@@ -5,7 +5,6 @@ import MemebooruCore
 /// of rows with their editors.
 struct StagingView: View {
     @Environment(Library.self) private var library
-    @Environment(\.zoom) private var zoom
     @Environment(\.compactLayout) private var compact
     @State private var selected: String?
     @FocusState private var filterFocused: Bool
@@ -21,7 +20,9 @@ struct StagingView: View {
                     if !library.stagedItems.isEmpty { toolbar }
                     if library.stagingGrid && library.stagingSelecting { SelectionBar() }
                     if library.stagingGrid {
-                        grid(shown, width: geo.size.width)
+                        GalleryGrid(width: geo.size.width) { box in
+                            ForEach(shown, id: \.id) { StagedGalleryCell(item: $0, box: box) }
+                        }
                     } else {
                         LazyVStack(alignment: .leading, spacing: Space.l) {
                             ForEach(shown, id: \.id) { item in
@@ -70,36 +71,38 @@ struct StagingView: View {
     private var toolbar: some View {
         @Bindable var lib = library
         let counts = Dictionary(grouping: library.stagedItems, by: \.kind).mapValues(\.count)
-        return HStack(alignment: .center, spacing: Space.l) {
+        let layout = compact ? AnyLayout(VStackLayout(alignment: .leading, spacing: Space.s))
+                             : AnyLayout(HStackLayout(spacing: Space.m))
+        return layout {
             if counts.count > 1 { KindTabs(counts: counts, total: library.stagedItems.count, selection: $lib.stagingKind) }
-            Spacer(minLength: Space.l)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: Space.m) { layoutControls; filterField.frame(width: compact ? 144 : 200) }
+                VStack(alignment: .leading, spacing: Space.s) { layoutControls; filterField.frame(maxWidth: .infinity) }
+            }
+            .frame(maxWidth: counts.count > 1 ? nil : .infinity, alignment: compact ? .leading : .trailing)
+        }
+    }
+
+    private var layoutControls: some View {
+        @Bindable var lib = library
+        return HStack(spacing: Space.m) {
             if library.stagingGrid {
-                LinkText(text: library.stagingSelecting ? "Done selecting" : "Select", size: 13, weight: library.stagingSelecting ? .bold : .regular) {
+                LinkText(text: library.stagingSelecting ? "Done selecting" : "Select", size: 12, weight: library.stagingSelecting ? .bold : .regular) {
                     library.stagingSelecting.toggle()
                 }
                 .help("Choose several items: combine pictures into one meme, or commit / discard them together. ⌘-click also selects.")
                 .accessibilityIdentifier("staging.select")
             }
             LayoutTabs(grid: $lib.stagingGrid)
-            TextField("", text: $lib.stagingFilter, prompt: Text("Find in staging").foregroundStyle(Theme.faint))
-                .textFieldStyle(.plain).zfont(12).focused($filterFocused)
-                .accessibilityIdentifier("stagingFilter")
-                .fieldChrome(focused: filterFocused)
-                .frame(width: compact ? 160 : 240)
-        }
+        }.fixedSize()
     }
 
-    /// The Posts grid: columns fill the page width exactly, every thumbnail centred in the same box.
-    private func grid(_ items: [StagedItem], width: CGFloat) -> some View {
-        let gap = Space.l
-        let avail = max(0, width - (compact ? Space.l : Space.xl) * 2)
-        let minCell = (compact ? GalleryCell.compactMinWidth : GalleryCell.minWidth) * zoom
-        let n = max(1, Int((avail + gap) / (minCell + gap)))
-        let cell = ((avail - gap * CGFloat(n - 1)) / CGFloat(n)).rounded(.down)
-        return LazyVGrid(columns: Array(repeating: GridItem(.fixed(cell), spacing: gap, alignment: .top), count: n),
-                         alignment: .leading, spacing: Space.xl) {
-            ForEach(items, id: \.id) { StagedGalleryCell(item: $0, width: cell) }
-        }
+    private var filterField: some View {
+        @Bindable var lib = library
+        return TextField("", text: $lib.stagingFilter, prompt: Text("Find in staging").foregroundStyle(Theme.faint))
+            .textFieldStyle(.plain).zfont(12).focused($filterFocused)
+            .accessibilityIdentifier("stagingFilter")
+            .fieldChrome(focused: filterFocused)
     }
 }
 
@@ -109,11 +112,12 @@ struct SelectionBar: View {
     var body: some View {
         let chosen = library.selectedStaged
         let pictures = chosen.filter(Library.combinable)
-        HStack(spacing: Space.m) {
+        let summary = HStack(spacing: Space.s) {
             Image(systemName: "checkmark.circle.fill").font(.system(size: 13)).foregroundStyle(Theme.link)
             Text(chosen.isEmpty ? "Click items to choose them; pictures are combined in the order you click them."
                                 : "\(chosen.count) chosen").zfont(12).foregroundStyle(Theme.text)
-            Spacer(minLength: Space.m)
+        }
+        let actions = Group {
             GlassButton(title: pictures.count >= 2 ? "Combine \(pictures.count) pictures" : "Combine pictures", symbol: "rectangle.split.2x1", prominent: true) {
                 library.compositeEditor = .new(pictures.map(\.id))
             }
@@ -123,6 +127,13 @@ struct SelectionBar: View {
             GlassButton(title: "Commit") { library.commitSelected() }.disabled(chosen.isEmpty)
             GlassButton(title: "Discard", tint: Theme.danger) { library.discardSelected() }.disabled(chosen.isEmpty)
             GlassButton(title: "Cancel") { library.stagingSelecting = false }
+        }
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: Space.s) { summary; Spacer(minLength: Space.m); actions }
+            VStack(alignment: .leading, spacing: Space.s) {
+                summary
+                FlowLayout(spacing: Space.s, lineSpacing: Space.s) { actions }
+            }
         }
         .padding(.horizontal, Space.m).padding(.vertical, Space.s)
         .background(RoundedRectangle(cornerRadius: 4).fill(Theme.paper))
@@ -134,7 +145,7 @@ struct SelectionBar: View {
 struct LayoutTabs: View {
     @Binding var grid: Bool
     var body: some View {
-        HStack(spacing: Space.m) {
+        HStack(spacing: Space.xs) {
             tab("Grid", "square.grid.2x2", on: grid) { grid = true }.accessibilityIdentifier("layout.grid")
             tab("List", "list.bullet", on: !grid) { grid = false }.accessibilityIdentifier("layout.list")
         }
@@ -143,11 +154,10 @@ struct LayoutTabs: View {
         Button(action: action) {
             HStack(spacing: Space.xs) {
                 Image(systemName: symbol).font(.system(size: 11))
-                Text(title).zfont(13, on ? .bold : .regular)
+                Text(title).zfont(12, on ? .bold : .regular)
             }
-            .foregroundStyle(on ? Theme.text : Theme.link)
         }
-        .buttonStyle(.plain).linkPointer()
+        .buttonStyle(SoftButtonStyle(kind: on ? .prominent : .normal)).linkPointer()
         .accessibilityAddTraits(on ? .isSelected : [])
     }
 }
@@ -238,8 +248,8 @@ struct StagedRow: View {
 
     private var tags: some View {
         FlowLayout(spacing: Space.m) {
-            ForEach(item.userTags, id: \.self) { Text($0).zfont(12).foregroundStyle(Theme.general) }
-            ForEach(item.suggestedTags, id: \.self) { Text($0).zfont(12).foregroundStyle(Theme.meta) }
+            ForEach(item.userTags, id: \.self) { Text($0).zfont(12).foregroundStyle(Theme.general).tagChip() }
+            ForEach(item.suggestedTags, id: \.self) { Text($0).zfont(12).foregroundStyle(Theme.meta).tagChip() }
         }
     }
 

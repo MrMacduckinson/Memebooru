@@ -228,6 +228,22 @@ final class MemebooruUITests: XCTestCase {
         waitText("emptyState", "Nothing pending")
     }
 
+    func testSidebarFilterDoesNotSearchUntilTagIsChosen() throws {
+        launch(try SeededCollection.make { s in
+            try s.commit(s.picture("frog", pattern: 1, tags: ["froggy"]))
+            try s.commit(s.picture("cat", pattern: 2, tags: ["kitty"]))
+        })
+        let cat = el("sidebarTag.kitty")
+        XCTAssertTrue(cat.waitForExistence(timeout: 5))
+        type("ogg", into: el("sidebarTagFilter"))
+        waitGone(cat, "the nonmatching tag to disappear")
+        XCTAssertEqual(postCells.count, 2)
+        el("sidebarTag.froggy").click()
+        waitText("pageTitle", "Search")
+        wait("only the chosen tag") { postCells.count == 1 }
+        XCTAssertEqual(postCells.firstMatch.label, "froggy")
+    }
+
     func testSearchBox() throws {
         launch(try SeededCollection.make { s in
             try s.commit(s.picture("tagged-frog", pattern: 1, tags: ["froggy"]))

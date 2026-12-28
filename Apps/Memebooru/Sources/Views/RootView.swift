@@ -6,34 +6,34 @@ import UniformTypeIdentifiers
 /// the page on the right. Detail pages open over the right side only, so the browse column stays put.
 struct RootView: View {
     @Environment(Library.self) private var library
-    #if os(iOS)
-    @Environment(\.horizontalSizeClass) private var sizeClass
-    #endif
-    /// Phone: the browse column becomes a drawer behind the header's menu button.
     @State private var drawerOpen = false
-
-    private var compact: Bool {
-        #if os(iOS)
-        sizeClass == .compact
-        #else
-        false
-        #endif
-    }
 
     var body: some View {
         @Bindable var lib = library
-        VStack(spacing: 0) {
-            Header(compact: compact) { withAnimation(.easeOut(duration: 0.2)) { drawerOpen.toggle() } }.zIndex(3)
-            if let b = library.busy { ProgressBar(label: b).zIndex(2) }
-            if let label = library.lastUndoLabel { UndoBar(label: label).zIndex(2) }
-            if let notice = library.notice { NoticeBar(text: notice).zIndex(2) }
-            HStack(spacing: 0) {
-                if !compact { BrowseSidebar() }
-                DetailNavigator { page }
+        GeometryReader { window in
+            let layout = ArchiveLayout(width: window.size.width)
+            let edge = max(0, (layout.width - 1920) / 2)
+            VStack(spacing: 0) {
+                Header { withAnimation(.easeOut(duration: 0.2)) { drawerOpen.toggle() } }
+                    .zIndex(3)
+                if let b = library.busy { ProgressBar(label: b).zIndex(2) }
+                if let label = library.lastUndoLabel { UndoBar(label: label).zIndex(2) }
+                if let notice = library.notice { NoticeBar(text: notice).zIndex(2) }
+                HStack(spacing: 0) {
+                    if !layout.drawer { BrowseSidebar() }
+                    DetailNavigator { page }
+                }
+                .padding(.horizontal, edge)
+                .background(alignment: .leading) { Theme.sidebar.frame(width: edge) }
+                .overlay(alignment: .leading) { if layout.drawer { drawer } }
             }
-            .overlay(alignment: .leading) { if compact { drawer } }
+            .sheet(item: $lib.compositeEditor) { target in CompositeEditor(target: target).environment(library) }
+            .sheet(item: $lib.editTarget) { target in EditSheet(target: target).environment(library) }
+            .environment(\.archiveLayout, layout)
+            .onChange(of: layout.drawer) { drawerOpen = false }
         }
         #if os(macOS)
+        .frame(minWidth: 480, minHeight: 360)
         .ignoresSafeArea(.container, edges: .top)   // the header IS the title bar (traffic lights sit in it)
         #endif
         .onAppear { if UserDefaults.standard.bool(forKey: "openDrawer") { drawerOpen = true } }   // debug: -openDrawer YES
@@ -41,9 +41,8 @@ struct RootView: View {
         .onChange(of: library.query) { drawerOpen = false }
         .pageBackground()
         .foregroundStyle(Theme.text)
-        .zfont(13)
+        .zfont(14)
         .environment(\.zoom, library.zoom)
-        .environment(\.compactLayout, compact)
         .preferredColorScheme(.light)
         .tint(Theme.link)
         .focusEffectDisabled()   // no native blue focus rings — fields draw their own
@@ -64,8 +63,7 @@ struct RootView: View {
                 if case .success(let urls) = r { library.combineFiles(urls) }
             }
         }
-        .sheet(item: $lib.compositeEditor) { target in CompositeEditor(target: target).environment(library) }
-        .sheet(item: $lib.editTarget) { target in EditSheet(target: target).environment(library) }
+
         .sheet(isPresented: $lib.presentXLogin) {
             XLoginView { session in library.setXSession(session) }
         }
@@ -78,10 +76,10 @@ struct RootView: View {
     @ViewBuilder private var drawer: some View {
         if drawerOpen {
             ZStack(alignment: .leading) {
-                Color.black.opacity(0.25).contentShape(Rectangle())
+                Color(hex: 0x1D2B20).opacity(0.48).contentShape(Rectangle())
                     .onTapGesture { withAnimation(.easeOut(duration: 0.2)) { drawerOpen = false } }
                     .transition(.opacity)
-                BrowseSidebar().shadow(color: .black.opacity(0.25), radius: 8, x: 2)
+                BrowseSidebar().compositingGroup().shadow(color: .black.opacity(0.25), radius: 8, x: 2)
                     .transition(.move(edge: .leading))
             }
             .ignoresSafeArea(edges: .bottom)
@@ -104,87 +102,85 @@ struct RootView: View {
 
 struct Header: View {
     @Environment(Library.self) private var library
-    var compact = false
-    var onMenu: () -> Void = {}
+    @Environment(\.archiveLayout) private var layout
+    let onMenu: () -> Void
 
     var body: some View {
-        Group {
-            if compact {
-                // Phone: menu · brand · Add on one row, the search pill full width under it.
-                VStack(spacing: Space.s) {
-                    HStack(spacing: Space.m) {
-                        Button(action: onMenu) {
-                            Image(systemName: "line.3.horizontal").font(.system(size: 17, weight: .semibold))
-                                .foregroundStyle(Theme.headerText).frame(width: Space.control + 8, height: Space.control + 8)
-                                .contentShape(Rectangle())
-                        }.buttonStyle(.plain)
-                        brand
-                        Spacer(minLength: Space.s)
-                        AddMenu()
+        VStack(spacing: 0) {
+            HStack(spacing: layout.compact ? Space.xs : layout.drawer ? Space.m : layout.gutter) {
+                if layout.drawer {
+                    Button(action: onMenu) {
+                        Image(systemName: "line.3.horizontal").font(.system(size: 17, weight: .semibold))
+                            .foregroundStyle(Theme.headerText).frame(width: 32, height: 40)
+                            .contentShape(Rectangle())
                     }
-                    .frame(height: Theme.headerHeight)
-                    SearchBox()
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Toggle sidebar")
                 }
-                .padding(.horizontal, Space.m)
-                .padding(.bottom, Space.m)
-            } else {
-                HStack(spacing: Space.xl) {
-                    brand
-                    SearchBox().frame(width: 300)
-                    AddMenu()
-                    Spacer(minLength: Space.l)
-                    status
+                brand
+                if !layout.compact {
+                    SearchBox().frame(width: layout.searchWidth).zIndex(2)
                 }
-                #if os(macOS)
-                .padding(.leading, 84)            // traffic lights end at ~68pt; one 16pt gap after them
-                #else
-                .padding(.leading, Space.l)
-                #endif
-                .padding(.trailing, Space.l)      // + HeaderLink's own 8pt = text ends 24pt in, on the page gutter
-                .frame(height: Theme.headerHeight)
+                Spacer(minLength: 0)
+                if !layout.drawer {
+                    if let b = library.busy {
+                        HStack(spacing: Space.s) {
+                            MBSpinner(color: Theme.headerAccent)
+                            Text(b).zfont(12).foregroundStyle(Theme.headerMuted).lineLimit(1)
+                        }
+                    }
+                    if library.waybackPending > 0 { WaybackStatus() }
+                }
+                AddMenu().zIndex(1)
+                HeaderLink(title: library.name, image: "PixelCollection", prominent: true, iconOnly: layout.compact) {
+                    library.presentCollectionPicker = true
+                }
+                .frame(maxWidth: layout.drawer ? 100 : 156)
+                .fixedSize(horizontal: true, vertical: false)
+                .help("Current collection — click to open another")
+            }
+            #if os(macOS)
+            .padding(.leading, 84)  // Room for the three window controls.
+            #else
+            .padding(.leading, layout.drawer ? Space.xs : Space.l)
+            #endif
+            .padding(.trailing, layout.gutter)
+            .frame(height: Theme.headerHeight)
+            .zIndex(1)
+            if layout.compact {
+                SearchBox().padding(.horizontal, layout.gutter).padding(.bottom, Space.s)
             }
         }
+        .frame(maxWidth: 1920)
+        .frame(maxWidth: .infinity)
         .background(LinearGradient(colors: [Theme.headerTop, Theme.headerBottom], startPoint: .top, endPoint: .bottom)
-            .ignoresSafeArea(edges: .top))   // iOS: runs up under the status bar
+            .ignoresSafeArea(edges: .top))
         .overlay(alignment: .bottom) {
-            VStack(spacing: 0) { Theme.headerLine.frame(height: 1); Theme.highlight.opacity(0.7).frame(height: 1) }
-                .offset(y: 1)
+            VStack(spacing: 0) { Theme.headerLine.frame(height: 1); Theme.ruleLight.frame(height: 1) }
+                .offset(y: 1).allowsHitTesting(false)
         }
         #if os(macOS)
         .gesture(WindowDragGesture())
         #endif
     }
 
-    /// Memebooru wordmark with the framed logo tile.
     private var brand: some View {
         Button { library.go(.gallery) } label: {
-            HStack(spacing: Space.s) {
-                RoundedRectangle(cornerRadius: 3).fill(Theme.menu)
-                    .frame(width: 24, height: 24)
-                    .overlay(RoundedRectangle(cornerRadius: 3).stroke(Theme.headerAccent, lineWidth: 2))
-                    .overlay(Image(systemName: "face.smiling").font(.system(size: 13, weight: .bold)).foregroundStyle(Theme.headerAccent))
-                HStack(spacing: 0) {
-                    Text("Meme").font(.custom(Theme.displayFamily, fixedSize: 20))
-                    Text("booru").font(.custom(Theme.displayFamily, fixedSize: 17).weight(.bold))
+            HStack(spacing: layout.drawer ? Space.xs : Space.s) {
+                let side: CGFloat = layout.width <= 370 ? 24 : layout.drawer ? 28 : 32
+                Image("MemebooruMark").resizable().frame(width: side, height: side)
+                    .accessibilityHidden(true)
+                Text("Memebooru").font(.custom(Theme.displayFamily, fixedSize: layout.drawer ? 20 : 24).bold())
+                    .foregroundStyle(.white).shadow(color: Theme.headerLine, radius: 0.5, y: 1)
+                if layout.width > 980 {
+                    Text("COLLECTION").font(.custom(Theme.bodyFamily, fixedSize: 10)).kerning(1)
+                        .foregroundStyle(Theme.headerText).padding([.top, .leading], Space.xs)
                 }
-                .foregroundStyle(Theme.headerText)
-                .fixedSize()
-            }
+            }.fixedSize()
         }
         .buttonStyle(.plain).linkPointer()
-    }
-
-    private var status: some View {
-        HStack(spacing: Space.l) {
-            if let b = library.busy {
-                HStack(spacing: Space.s) { MBSpinner(color: Theme.headerAccent); Text(b).zfont(12).foregroundStyle(Theme.headerMuted).lineLimit(1) }
-            }
-            if library.waybackPending > 0 { WaybackStatus() }
-            HeaderLink(title: library.name, symbol: "chevron.right.circle.fill", color: Theme.headerAccent) {
-                library.presentCollectionPicker = true
-            }
-            .help("Current collection — click to open another")
-        }
+        .padding(.trailing, layout.width > 1210 ? Space.s : 0)
+        .accessibilityLabel("Memebooru")
     }
 }
 
@@ -213,38 +209,47 @@ struct WaybackStatus: View {
     }
 }
 
-/// Header menu item: light text + a small circled glyph, like "Deviant Login ⌄" / "Join … ▸".
 struct HeaderLink: View {
     let title: String
-    var symbol: String = "chevron.down.circle.fill"
-    var color: Color = Theme.headerText
+    let image: String
+    var prominent = false
+    var iconOnly = false
     var active = false
     let action: () -> Void
     @State private var hover = false
+
     var body: some View {
         Button(action: action) {
-            HStack(spacing: Space.iconLabel) {
-                Text(title).zfont(13).lineLimit(1).fixedSize()
-                Image(systemName: symbol).font(.system(size: 11)).foregroundStyle(Theme.headerMuted)
+            HStack(spacing: Space.xs) {
+                Image(image).resizable().interpolation(.none).frame(width: 16, height: 16)
+                    .accessibilityHidden(true)
+                if !iconOnly {
+                    Text(title).zfont(12, prominent ? .bold : .regular).lineLimit(1)
+                        .underline(hover || active)
+                        .truncationMode(.middle)
+                    Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
+                }
             }
-            .foregroundStyle(color)
-            .padding(.horizontal, Space.s).frame(height: Space.control + 4)
-            .background(RoundedRectangle(cornerRadius: 4).fill(hover || active ? Color(hex: 0x46524A) : .clear))
-            .contentShape(Rectangle())
+            .foregroundStyle(hover || active ? Theme.headerHover : Theme.headerText)
+            .shadow(color: Theme.headerLine, radius: 0.5, y: 1)
+            .frame(minWidth: 32, minHeight: 32).contentShape(Rectangle())
         }
         .buttonStyle(.plain).linkPointer()
+        .accessibilityLabel(title)
         .onHover { hover = $0 }
     }
 }
 
 /// Dark menu panel that hangs off the header (the site's `.oh-menu`).
 struct HeaderMenuPanel<Content: View>: View {
-    var width: CGFloat = 250
+    var width: CGFloat? = nil
     @ViewBuilder var content: Content
     var body: some View {
         VStack(alignment: .leading, spacing: 0) { content }
             .padding(.vertical, Space.xs)
+            .frame(maxWidth: .infinity, alignment: .leading)
             .frame(width: width, alignment: .leading)
+            .fixedSize(horizontal: false, vertical: true)
             .background(Theme.menu)
             .clipShape(UnevenRoundedRectangle(bottomLeadingRadius: 4, bottomTrailingRadius: 4))
             .shadow(color: .black.opacity(0.35), radius: 6, x: 0, y: 3)
@@ -278,13 +283,17 @@ struct HeaderMenuRow: View {
 }
 
 struct HeaderMenuSeparator: View {
-    var body: some View { Color(hex: 0x2B3432).frame(height: 1).padding(.vertical, Space.xs) }
+    var body: some View { Theme.headerLine.frame(height: 1).padding(.vertical, Space.xs) }
 }
 
 // MARK: - Left browse column
 
 struct BrowseSidebar: View {
     @Environment(Library.self) private var library
+    @Environment(\.archiveLayout) private var layout
+    @State private var tagFilter = ""
+    @State private var expanded = false
+    @FocusState private var filtering: Bool
 
     /// Kind meta-tags, shown like the site's category list.
     private static let kindTags: [(tag: String, title: String)] = [
@@ -295,18 +304,18 @@ struct BrowseSidebar: View {
     var body: some View {
         let usage = Dictionary(library.tags.map { ($0.tag.name, $0.usage) }, uniquingKeysWith: { a, _ in a })
         let popular = library.tags.filter { $0.tag.kind == .normal && $0.usage > 0 }
-            .sorted { ($0.usage, $1.tag.name) > ($1.usage, $0.tag.name) }.prefix(16)
+            .sorted { $0.usage == $1.usage ? $0.tag.name < $1.tag.name : $0.usage > $1.usage }
         ScrollView {
-            VStack(alignment: .leading, spacing: Space.xl) {
+            VStack(alignment: .leading, spacing: Space.l) {
                 group("Browse") {
-                    NavRow(title: "Posts", symbol: "photo.on.rectangle.angled", section: .gallery, count: nil)
-                    NavRow(title: "Staging", symbol: "tray.and.arrow.down", section: .staging, count: library.stagedItems.count)
-                    NavRow(title: "Duplicates", symbol: "square.on.square", section: .duplicates, count: library.duplicateClusters.count)
-                    NavRow(title: "History", symbol: "clock.arrow.circlepath", section: .history, count: nil)
+                    NavRow(title: "Posts", image: "PixelPosts", section: .gallery, count: library.memeCount)
+                    NavRow(title: "Staging", image: "PixelStaging", section: .staging, count: library.stagedItems.count)
+                    NavRow(title: "Duplicates", image: "PixelDuplicates", section: .duplicates, count: library.duplicateClusters.count)
+                    NavRow(title: "History", image: "PixelHistory", section: .history, count: nil)
                 }
                 group("Manage") {
-                    NavRow(title: "Tags", symbol: "tag", section: .tags, count: nil)
-                    NavRow(title: "Sync", symbol: "arrow.triangle.2.circlepath", section: .sync, count: library.sync.nearby.count)
+                    NavRow(title: "Tags", image: "PixelTags", section: .tags, count: nil)
+                    NavRow(title: "Sync", image: "PixelSync", section: .sync, count: library.sync.nearby.count)
                 }
                 let kinds = Self.kindTags.filter { (usage[$0.tag] ?? 0) > 0 }
                 if !kinds.isEmpty {
@@ -314,70 +323,99 @@ struct BrowseSidebar: View {
                         ForEach(kinds, id: \.tag) { k in CategoryRow(title: k.title, tag: k.tag, count: usage[k.tag] ?? 0) }
                     }
                 }
-                if !popular.isEmpty {
-                    group("Popular tags") {
-                        ForEach(Array(popular), id: \.id) { r in CategoryRow(title: r.tag.name, tag: r.tag.name, count: r.usage) }
-                    }
-                }
-                collectionPill
+                if !popular.isEmpty { tagList(popular) }
+                Rule()
+                SidebarCollectionLink()
             }
             .padding(.horizontal, Space.l)
-            .padding(.top, Space.xl)          // same top as the page, so "Browse" lines up with the page title
-            .padding(.bottom, Space.xxl)
+            .padding(.top, Space.l)
+            .padding(.bottom, Space.xl)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .scrollIndicators(.never)
-        .frame(width: Theme.sidebarWidth)
+        .frame(width: layout.sidebar)
         .background(Theme.sidebar)
-        .overlay(alignment: .trailing) { Theme.sidebarRule.frame(width: 1) }
+        .overlay(alignment: .trailing) {
+            HStack(spacing: 0) { Theme.rule.frame(width: 1); Theme.headerText.frame(width: 1) }
+                .offset(x: 1).allowsHitTesting(false)
+        }
+        .onChange(of: library.collection?.url) { tagFilter = ""; expanded = false }
     }
 
     private func group<C: View>(_ title: String, @ViewBuilder _ rows: () -> C) -> some View {
-        VStack(alignment: .leading, spacing: Space.s) {
+        VStack(alignment: .leading, spacing: Space.xs) {
             SectionLabel(text: title)
-            VStack(alignment: .leading, spacing: 0) { rows() }   // rows carry their own 4pt padding
+            VStack(alignment: .leading, spacing: 0) { rows() }
         }
     }
 
-    /// The "Mature Content Filter ON" pill, repurposed: which collection is open.
-    private var collectionPill: some View {
-        Button { library.presentCollectionPicker = true } label: {
-            HStack(spacing: Space.iconLabel) {
-                Image(systemName: "folder").font(.system(size: 11))
-                Text("\(library.name) · \(library.memeCount) posts").zfont(11).lineLimit(1)
+    private func tagList(_ popular: [TagRowModel]) -> some View {
+        let term = tagFilter.trimmingCharacters(in: .whitespaces)
+        let matches = term.isEmpty ? popular : popular.filter { $0.tag.name.localizedCaseInsensitiveContains(term) }
+        let visible = term.isEmpty && !expanded ? matches.prefix(14) : matches[...]
+        return VStack(alignment: .leading, spacing: Space.xs) {
+            HStack(alignment: .firstTextBaseline, spacing: Space.xs) {
+                SectionLabel(text: "Popular tags")
+                Text(String(popular.count)).zfont(10).foregroundStyle(Theme.muted)
             }
-            .foregroundStyle(Theme.muted)
-            .padding(.horizontal, Space.s).padding(.vertical, Space.xs)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(RoundedRectangle(cornerRadius: 4).fill(Theme.surface))
-            .overlay(RoundedRectangle(cornerRadius: 4).stroke(Theme.rule))
+            TextField("", text: $tagFilter, prompt: Text("Find a tag…").foregroundStyle(Theme.faint))
+                .textFieldStyle(.plain).zfont(12).focused($filtering)
+                .accessibilityLabel("Find a tag").accessibilityIdentifier("sidebarTagFilter")
+                .fieldChrome(focused: filtering, height: layout.drawer ? 36 : 28, fill: Theme.paper)
+                .padding(.bottom, Space.xs)
+            LazyVStack(alignment: .leading, spacing: 0) {
+                ForEach(visible) { r in CategoryRow(title: r.tag.name, tag: r.tag.name, count: r.usage) }
+                if matches.isEmpty { Text("No matching tags").zfont(12).foregroundStyle(Theme.muted) }
+            }
+            if term.isEmpty && popular.count > 14 {
+                LinkText(text: expanded ? "Show less  ‹" : "All tags  ›", size: 12, weight: .bold) {
+                    expanded.toggle()
+                }.padding(.leading, Space.l).frame(minHeight: 24)
+            }
         }
-        .buttonStyle(.plain).linkPointer()
-        .help("Open another collection")
     }
 }
 
-/// Primary nav row: icon + label (+ count). Current page is rust-colored like "Deviations" on the site.
+private struct SidebarCollectionLink: View {
+    @Environment(Library.self) private var library
+    var body: some View {
+        Button { library.presentCollectionPicker = true } label: {
+            HStack(spacing: Space.s) {
+                Image("PixelCollection").resizable().interpolation(.none).frame(width: 16, height: 16)
+                Text(library.name).zfont(12).lineLimit(1).truncationMode(.middle)
+                Image(systemName: "chevron.right").font(.system(size: 10))
+            }
+            .foregroundStyle(Theme.link)
+        }
+        .buttonStyle(.plain).linkPointer().help("Open another collection")
+    }
+}
+
+/// The current section stays highlighted while viewing a post.
 struct NavRow: View {
     @Environment(Library.self) private var library
+    @Environment(\.archiveLayout) private var layout
     let title: String
-    let symbol: String
+    let image: String
     let section: Library.Section
     let count: Int?
     @State private var hover = false
+
     var body: some View {
-        let selected = library.section == section   // stays lit on a post page, like "Deviations" on the site
+        let selected = library.section == section
         Button { library.go(section) } label: {
             HStack(spacing: Space.s) {
-                Image(systemName: symbol).font(.system(size: 13, weight: .medium)).frame(width: NavRow.iconWidth)
-                    .foregroundStyle(selected ? Theme.selected : Theme.muted)
-                Text(title).zfont(14)
+                Image(image).resizable().interpolation(.none).frame(width: 16, height: 16).accessibilityHidden(true)
+                Text(title).zfont(14, selected ? .bold : .regular).lineLimit(1).minimumScaleFactor(0.75)
                     .foregroundStyle(selected ? Theme.selected : (hover ? Theme.linkHover : Theme.link))
+                    .shadow(color: selected ? .white : .clear, radius: 0, y: 1)
                     .underline(hover && !selected)
                 Spacer(minLength: Space.xs)
-                if let count, count > 0 { Text("\(count)").zfont(11).monospacedDigit().foregroundStyle(Theme.muted) }
+                if let count, count > 0 {
+                    Text(String(count)).zfont(10).monospacedDigit().foregroundStyle(Theme.muted)
+                }
             }
-            .padding(.vertical, Space.xs)
+            .padding(.horizontal, Space.xs)
+            .frame(minHeight: layout.drawer ? 36 : 28)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain).linkPointer()
@@ -385,13 +423,11 @@ struct NavRow: View {
         .accessibilityIdentifier("nav.\(title)")
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
-    static let iconWidth: CGFloat = 18
-    /// Where a nav row's label starts — category rows indent to exactly here, so all sidebar text shares one edge.
-    static let labelInset: CGFloat = iconWidth + Space.s
 }
 
 /// Indented category link (a tag search), bold when it is the current query.
 struct CategoryRow: View {
+    @Environment(\.archiveLayout) private var layout
     @Environment(Library.self) private var library
     let title: String
     let tag: String
@@ -401,17 +437,19 @@ struct CategoryRow: View {
         let current = library.query.trimmingCharacters(in: .whitespaces) == tag && library.section == .gallery
         Button { library.search(tag: tag) } label: {
             HStack(spacing: Space.xs) {
-                Text(title).zfont(12, current ? .bold : .regular).lineLimit(1)
+                Text(title).zfont(layout.drawer ? 14 : 12, current ? .bold : .regular).lineLimit(1)
                     .foregroundStyle(current ? Theme.text : (hover ? Theme.linkHover : Theme.link))
-                    .underline(hover && !current)
+                    .underline(hover || current)
                 Spacer(minLength: Space.xs)
-                Text("\(count)").zfont(10).monospacedDigit().foregroundStyle(Theme.faint)
+                Text("\(count)").zfont(10).monospacedDigit().foregroundStyle(Theme.muted)
             }
-            .padding(.leading, NavRow.labelInset).padding(.vertical, Space.xs)
+            .padding(.leading, layout.width <= 1210 ? Space.m : Space.l).padding(.trailing, Space.xs)
+            .frame(minHeight: layout.drawer ? 36 : 24)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain).linkPointer()
         .onHover { hover = $0 }
+        .accessibilityIdentifier("sidebarTag." + tag)
     }
 }
 
@@ -452,7 +490,7 @@ struct NoticeBar: View {
                 .buttonStyle(.plain).linkPointer()
         }
         .padding(.horizontal, Space.l).padding(.vertical, Space.s)
-        .background(Color(hex: 0xE4EEF1))
+        .background(Theme.surfaceSunk)
         .overlay(alignment: .bottom) { Theme.rule.frame(height: 1) }
     }
 }
@@ -485,22 +523,15 @@ struct UndoBar: View {
 /// "Add ⌄" header menu — a dark dropdown, no native `Menu`.
 struct AddMenu: View {
     @Environment(Library.self) private var library
-    #if os(iOS)
-    @Environment(\.horizontalSizeClass) private var sizeClass
-    /// Phone: "Add" sits at the right edge, so the menu opens leftwards.
-    private var menuAlignment: Alignment { sizeClass == .compact ? .topTrailing : .topLeading }
-    #else
-    private let menuAlignment = Alignment.topLeading
-    #endif
     @State private var open = false
     @State private var showTweet = false
     @State private var showText = false
     @State private var input = ""
     var body: some View {
-        HeaderLink(title: "Add", active: open) { open.toggle() }
+        HeaderLink(title: "Add", image: "PixelAdd", active: open) { open.toggle() }
             .help("Add memes")
-            .overlay(alignment: menuAlignment) {
-                if open { dropdown.offset(y: Theme.headerHeight - 6).zIndex(100) }
+            .overlay(alignment: .topTrailing) {
+                if open { dropdown.offset(y: 40).zIndex(100) }
             }
             .sheet(isPresented: $showTweet) { PromptSheet(title: "Tweet URL", text: $input, placeholder: "https://x.com/user/status/…") { library.importTweet(input); input = "" } }
             .sheet(isPresented: $showText) { PromptSheet(title: "Text meme", text: $input, placeholder: "Paste text…", multiline: true) { library.stage(text: input); input = "" } }
@@ -537,43 +568,60 @@ struct AddMenu: View {
 /// The header search pill: sunken field + "Search" button, tag suggestions in a dark dropdown.
 struct SearchBox: View {
     @Environment(Library.self) private var library
+    @Environment(\.archiveLayout) private var layout
+    @Environment(\.zoom) private var zoom
     @FocusState private var focused: Bool
+    @State private var hover = false
 
     var body: some View {
         @Bindable var lib = library
+        let border = RoundedRectangle(cornerRadius: Theme.cardRadius)
+        let shortPrompt = (layout.compact ? layout.width - 2 * layout.gutter : layout.searchWidth) < 225 * zoom
         HStack(spacing: 0) {
-            TextField("", text: $lib.typedQuery, prompt: Text("tags, \"text\", -exclude").foregroundStyle(Color(hex: 0x6F8175)))
-                .textFieldStyle(.plain).zfont(12).foregroundStyle(Theme.text).focused($focused)
-                .accessibilityIdentifier("searchField")
+            TextField("", text: $lib.typedQuery, prompt: Text(shortPrompt ? "Tags" : "tags, \"text\", -exclude").foregroundStyle(Color(hex: 0x374B40)))
+                .textFieldStyle(.plain).zfont(layout.compact ? 14 : 12).foregroundStyle(Color(hex: 0x263D33)).focused($focused)
+                .accessibilityLabel("Search posts").accessibilityIdentifier("searchField")
                 .onSubmit { library.go(.gallery); focused = false }
                 .onChange(of: library.wantSearchFocus) { _, v in if v { focused = true; library.wantSearchFocus = false } }
                 .padding(.horizontal, Space.s)
             if !library.query.isEmpty {
                 Button { library.query = "" } label: {
-                    Image(systemName: "xmark.circle.fill").font(.system(size: 11)).foregroundStyle(Color(hex: 0x6F8175))
-                }.buttonStyle(.plain).linkPointer().padding(.trailing, Space.s)
+                    Image(systemName: "xmark.circle.fill").font(.system(size: 12)).foregroundStyle(Theme.muted)
+                        .frame(width: 28, height: 30).contentShape(Rectangle())
+                }.buttonStyle(.plain).linkPointer().accessibilityLabel("Clear search")
             }
             Button { library.go(.gallery); focused = false } label: {
-                Text("Search").zfont(12).foregroundStyle(Theme.headerAccent)
-                    .padding(.horizontal, Space.s + 2).frame(maxHeight: .infinity)
-                    .background(LinearGradient(colors: [Color(hex: 0x5E7064), Color(hex: 0x46554B)], startPoint: .top, endPoint: .bottom))
-                    .overlay(alignment: .leading) { Color(hex: 0x2B3432).frame(width: 1) }
-            }.buttonStyle(.plain).linkPointer().accessibilityIdentifier("searchButton")
+                Text("Search").zfont(12, .bold).foregroundStyle(hover ? Theme.headerHover : Theme.headerAccent)
+                    .shadow(color: Theme.headerLine, radius: 0, y: 1)
+                    .padding(.horizontal, Space.m).frame(minWidth: 80, maxHeight: .infinity)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .background(LinearGradient(colors: [Color(hex: 0x506655), Color(hex: hover ? 0x435948 : 0x3D5045)],
+                                               startPoint: .top, endPoint: .bottom))
+                    .overlay(alignment: .leading) { Theme.headerLine.frame(width: 1) }
+            }
+            .buttonStyle(.plain).linkPointer().onHover { hover = $0 }.accessibilityIdentifier("searchButton")
         }
-        .frame(height: 24)
-        .background(LinearGradient(colors: [Color(hex: focused ? 0xE9F0E8 : 0xB3C1B5), Color(hex: focused ? 0xFDFFFC : 0xC9D5CA)], startPoint: .top, endPoint: .bottom))
-        .clipShape(RoundedRectangle(cornerRadius: 5))
-        .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color(hex: 0x2B3432), lineWidth: 1))
+        .frame(height: Space.control)
+        .background {
+            if focused { Color.white }
+            else {
+                LinearGradient(colors: [Color(hex: 0xADBEAE), Theme.headerMuted], startPoint: .top, endPoint: .bottom)
+            }
+        }
+        .clipShape(border)
+        .overlay(border.strokeBorder(Theme.headerLine))
+        .overlay { if focused { border.stroke(Theme.headerAccent, lineWidth: 1) } }
+        .shadow(color: Theme.border, radius: 0, y: 1)
         .overlay(alignment: .topLeading) {
             if focused, !suggestions.isEmpty {
-                HeaderMenuPanel(width: 300) {
+                HeaderMenuPanel {
                     ForEach(suggestions, id: \.text) { s in
                         HeaderMenuRow(title: s.isAlias ? "\(s.text) → \(s.tag.name)" : s.text,
                                       symbol: s.tag.kind == .meta ? "tag.fill" : "tag",
                                       trailing: "\(s.usage)") { complete(with: s) }
                     }
                 }
-                .offset(y: 30).zIndex(10)
+                .offset(y: 40).zIndex(10)
             }
         }
     }
@@ -602,6 +650,7 @@ struct SearchBox: View {
 // MARK: - Shared bits
 
 struct PromptSheet: View {
+    @Environment(\.compactLayout) private var compact
     let title: String
     @Binding var text: String
     var placeholder = ""
@@ -622,25 +671,33 @@ struct PromptSheet: View {
                 GlassButton(title: "Add", prominent: true) { onSubmit(); dismiss() }.keyboardShortcut(.defaultAction).disabled(text.isEmpty)
             }
         }
-        .padding(Space.xl).frame(minWidth: 440)
+        .padding(Space.xl).frame(minWidth: compact ? nil : 440)
         .background(Theme.surface)
         .preferredColorScheme(.light)
     }
 }
 
-/// Inline tag list: colored links separated by spaces, like a booru post page.
 struct TagLine: View {
     let tags: [Tag]
-    var size: CGFloat = 13
-    var onRemove: ((Tag) -> Void)? = nil
+    let onRemove: (Tag) -> Void
     @Environment(Library.self) private var library
+    @State private var hovered: String?
+
     var body: some View {
-        FlowLayout(spacing: Space.m) {
-            ForEach(tags, id: \.id) { t in
+        FlowLayout(spacing: Space.s) {
+            ForEach(tags, id: \.id) { tag in
+                let active = hovered == tag.name
                 HStack(spacing: Space.xs) {
-                    LinkText(text: t.name, color: Theme.tagColor(t.kind), size: size) { library.search(tag: t.name) }
-                    if let onRemove { LinkText(text: "×", color: Theme.faint, size: size - 1) { onRemove(t) } }
+                    Button { library.search(tag: tag.name) } label: {
+                        Text(tag.name).zfont(12).lineLimit(1).underline(active)
+                            .foregroundStyle(active ? Theme.linkHover : Theme.tagColor(tag.kind))
+                    }
+                    Button { onRemove(tag) } label: {
+                        Text("×").zfont(12).foregroundStyle(Theme.faint).frame(minWidth: 14, minHeight: 24)
+                    }.accessibilityLabel("Remove \(tag.name)")
                 }
+                .buttonStyle(.plain).linkPointer().tagChip(hover: active)
+                .onHover { hovered = $0 ? tag.name : nil }
             }
         }
     }
@@ -649,11 +706,15 @@ struct TagLine: View {
 struct FlowLayout: Layout {
     var spacing: CGFloat = 6
     var lineSpacing: CGFloat = Space.xs
+    private func size(of view: LayoutSubview, width: CGFloat) -> CGSize {
+        let ideal = view.sizeThatFits(.unspecified)
+        return ideal.width <= width ? ideal : view.sizeThatFits(ProposedViewSize(width: width, height: nil))
+    }
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
         let w = proposal.width ?? 400
         var x: CGFloat = 0, y: CGFloat = 0, rowH: CGFloat = 0
         for s in subviews {
-            let sz = s.sizeThatFits(.unspecified)
+            let sz = size(of: s, width: w)
             if x + sz.width > w, x > 0 { x = 0; y += rowH + lineSpacing; rowH = 0 }
             x += sz.width + spacing; rowH = max(rowH, sz.height)
         }
@@ -662,9 +723,9 @@ struct FlowLayout: Layout {
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
         var x = bounds.minX, y = bounds.minY, rowH: CGFloat = 0
         for s in subviews {
-            let sz = s.sizeThatFits(.unspecified)
+            let sz = size(of: s, width: bounds.width)
             if x + sz.width > bounds.maxX, x > bounds.minX { x = bounds.minX; y += rowH + lineSpacing; rowH = 0 }
-            s.place(at: CGPoint(x: x, y: y), proposal: .unspecified)
+            s.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(sz))
             x += sz.width + spacing; rowH = max(rowH, sz.height)
         }
     }
@@ -705,10 +766,10 @@ struct TrafficLightAligner: NSViewRepresentable {
     }
     func makeCoordinator() -> Coordinator { Coordinator() }
 
-    final class Coordinator {
+    @MainActor final class Coordinator {
         private weak var window: NSWindow?
         private var observers: [NSObjectProtocol] = []
-        private var centerY: CGFloat = 21
+        private var centerY = Theme.headerHeight / 2
         private var applying = false
 
         func attach(to window: NSWindow?, centerY: CGFloat) {
@@ -720,12 +781,16 @@ struct TrafficLightAligner: NSViewRepresentable {
                 self.window = window
                 let nc = NotificationCenter.default
                 for name in [NSWindow.didResizeNotification, NSWindow.didExitFullScreenNotification, NSWindow.didBecomeKeyNotification] {
-                    observers.append(nc.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in self?.apply() })
+                    observers.append(nc.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in
+                        MainActor.assumeIsolated { self?.apply() }
+                    })
                 }
                 for type in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
                     guard let b = window.standardWindowButton(type) else { continue }
                     b.postsFrameChangedNotifications = true
-                    observers.append(nc.addObserver(forName: NSView.frameDidChangeNotification, object: b, queue: .main) { [weak self] _ in self?.apply() })
+                    observers.append(nc.addObserver(forName: NSView.frameDidChangeNotification, object: b, queue: .main) { [weak self] _ in
+                        MainActor.assumeIsolated { self?.apply() }
+                    })
                 }
             }
             apply()

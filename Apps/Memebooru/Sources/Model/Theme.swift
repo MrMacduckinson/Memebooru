@@ -1,57 +1,53 @@
 import SwiftUI
+import MemebooruCore
 
-/// deviantART v7 (2011) look: sage-green paper, dark green-gray header, teal links, Verdana body,
-/// Trebuchet headings, soft thumb shadows, "gruze" boxes. Every value below was sampled from the
-/// archived site (web.archive.org, deviantart.com 2011-09-01) or lifted from its v6core.css.
+/// Native palette and metrics for the archive. Keep presentation out of the shared collection model.
 enum Theme {
-    // Ground
-    static let background   = Color(hex: 0xD5E0D2)   // page (body gradient settles here)
-    static let sidebar      = Color(hex: 0xDAE4D9)   // left browse column
-    static let sidebarRule  = Color(hex: 0xAEBEB2)   // its right edge
-    static let surface      = Color(hex: 0xDDE6DB)   // gruze box body
-    static let surfaceSunk  = Color(hex: 0xE3EADF)   // comment / inner well
-    static let surfaceHover = Color(hex: 0xE8EFE6)   // row hover
-    static let paper        = Color(hex: 0xFBFCFA)   // inputs, literature page
-    static let border       = Color(hex: 0xA6B2A6)   // gruze border
-    static let rule         = Color(hex: 0xBFCDBD)   // section divider…
-    static let ruleLight    = Color(hex: 0xEDF2ED)   // …and its 1px highlight underneath
-    static let highlight    = Color(hex: 0xF2FCF1)   // top inner highlight of boxes/buttons
+    static let background   = Color(hex: 0xCDDACA)
+    static let sidebar      = Color(hex: 0xD7E2D4)
+    static let surface      = Color(hex: 0xDFE8DB)
+    static let surfaceSunk  = Color(hex: 0xDBE5D7)
+    static let surfaceHover = Color(hex: 0xF6F9EE)
+    static let paper        = Color(hex: 0xEDF3E9)
+    static let field        = Color(hex: 0xFAFCF9)
+    static let border       = Color(hex: 0x96A998)
+    static let rule         = Color(hex: 0xAFBFAC)
+    static let ruleLight    = Color(hex: 0xEFF6E8).opacity(0.67)
+    static let highlight    = Color.white.opacity(0.6)
+    static let softShadow   = Color(hex: 0x1D3124).opacity(0.26)
 
-    // Header ("overhead")
-    static let headerTop    = Color(hex: 0x53655B)
-    static let headerBottom = Color(hex: 0x738678)
-    static let headerLine   = Color(hex: 0x40504B)
-    static let headerText   = Color(hex: 0xEAF2EE)
-    static let headerMuted  = Color(hex: 0x9EB1A3)
-    static let headerAccent = Color(hex: 0xBDD023)   // "Join deviantART for FREE" yellow-green
-    static let menu         = Color(hex: 0x3C4441)   // dropdown panels hanging off the header
+    static let headerTop    = Color(hex: 0x3C4E42)
+    static let headerBottom = Color(hex: 0x536557)
+    static let headerLine   = Color(hex: 0x293E30)
+    static let headerText   = Color(hex: 0xE5EFDF)
+    static let headerMuted  = Color(hex: 0xC9D6C6)
+    static let headerAccent = Color(hex: 0xD8E845)
+    static let headerHover  = Color(hex: 0xF3FF98)
+    static let menu         = Color(hex: 0x27382B)
 
-    // Ink
-    static let text         = Color(hex: 0x2C3635)
-    static let muted        = Color(hex: 0x6B8678)   // "in Paintings", detail labels
-    static let faint        = Color(hex: 0x8C9B8C)
-    static let link         = Color(hex: 0x337287)
-    static let linkHover    = Color(hex: 0x196BA7)
-    static let selected     = Color(hex: 0xB35E33)   // current sidebar item ("Deviations")
-    static let danger       = Color(hex: 0xB8412F)
-    // Caution notes (uncommon formats): pale straw, like the site's "mature content" notices.
-    static let warnBackground = Color(hex: 0xF6F1D2)
-    static let warnBorder     = Color(hex: 0xD6C877)
-    static let warnInk        = Color(hex: 0x7A5A00)
+    static let text         = Color(hex: 0x293431)
+    static let green        = Color(hex: 0x41564B)
+    static let muted        = Color(hex: 0x4A5F54)
+    static let faint        = Color(hex: 0x586E60)
+    static let link         = Color(hex: 0x246079)
+    static let linkHover    = Color(hex: 0x035B9B)
+    static let selected     = Color(hex: 0x96411B)
+    static let danger       = Color(hex: 0x963826)
+    static let warnBackground = Color(hex: 0xF5E1C8)
+    static let warnBorder     = Color(hex: 0xCBAD89)
+    static let warnInk        = Color(hex: 0x7B3524)
     static let accent       = link
 
-    // Buttons (gmbutton2 / "Search Art")
-    static let buttonTop    = Color(hex: 0xF4F7F3)
-    static let buttonBottom = Color(hex: 0xDCE4DA)
-    static let buttonBorder = Color(hex: 0x9EAD9E)
-    static let goTop        = Color(hex: 0xF0F59C)
-    static let goBottom     = Color(hex: 0xD6E35A)
-    static let goBorder     = Color(hex: 0xA9B83E)
-    static let goText       = Color(hex: 0x4E6117)
-
-    // Tags: general = the site's link teal, meta = the header's olive-green, darkened for paper.
+    static let buttonTop    = Color(hex: 0xF4F8EF)
+    static let buttonBottom = Color(hex: 0xD4E0D1)
+    static let buttonBorder = border
+    static let buttonText   = Color(hex: 0x284B55)
+    static let goTop        = Color(hex: 0xE9F88D)
+    static let goBottom     = Color(hex: 0xB3CC4E)
+    static let goBorder     = Color(hex: 0x829A37)
+    static let goText       = Color(hex: 0x36441B)
     static let general      = link
-    static let meta         = Color(hex: 0x6A7F1C)
+    static let meta         = Color(hex: 0x495F27)
     static let tweetBackground = paper
 
     static func tagColor(_ kind: TagKind) -> Color { kind == .meta ? meta : general }
@@ -62,12 +58,10 @@ enum Theme {
     static let displayFamily = "Trebuchet MS"
 
     // MARK: Layout
-    static let headerHeight: CGFloat = 42
-    static let sidebarWidth: CGFloat = 208
+    static let headerHeight: CGFloat = 48
     static let detailSidebarWidth: CGFloat = 300
-    static let cardRadius: CGFloat = 5
+    static let cardRadius: CGFloat = 4
     static let fieldMaxWidth: CGFloat = 640   // readable line length for inputs / prose
-    static let thumbBox: CGFloat = 150        // DA's 150px thumbnail box
     static let zoomSteps: [CGFloat] = [0.75, 0.85, 0.92, 1.0, 1.1, 1.2, 1.35, 1.5, 1.7]
 }
 
@@ -76,7 +70,7 @@ enum Theme {
 ///  s   8  — items of one group: buttons in a row, heading ↔ its rule, lines of a key/value list
 ///  m   12 — rule ↔ the content it heads; elements inside a box
 ///  l   16 — padding inside every box; sibling boxes/rows; sidebar inset
-///  xl  24 — page gutters (left, right, top); between sections; page header ↔ content
+///  xl  24 — desktop page gutters, gallery spacing
 ///  xxl 32 — between the two columns of a detail page; bottom of a scroll page
 /// Plus two fixed metrics: `iconLabel` (icon ↔ its label) and `control` (height of every button/field).
 enum Space {
@@ -87,7 +81,7 @@ enum Space {
     static let xl: CGFloat = 24
     static let xxl: CGFloat = 32
     static let iconLabel: CGFloat = 6
-    static let control: CGFloat = 26
+    static let control: CGFloat = 32
 }
 
 /// "1 group", "3 groups".
@@ -99,15 +93,51 @@ extension Color {
     }
 }
 
-import MemebooruCore
-
 /// Interface zoom (⌘+ / ⌘−). Multiplies every explicit font size and the thumbnail size.
 private struct ZoomKey: EnvironmentKey { static let defaultValue: CGFloat = 1 }
 extension EnvironmentValues { var zoom: CGFloat { get { self[ZoomKey.self] } set { self[ZoomKey.self] = newValue } } }
 
-/// Phone width (compact size class): one column, rows stacked instead of side by side.
-private struct CompactLayoutKey: EnvironmentKey { static let defaultValue = false }
-extension EnvironmentValues { var compactLayout: Bool { get { self[CompactLayoutKey.self] } set { self[CompactLayoutKey.self] = newValue } } }
+/// One set of width breakpoints for the window, sidebar and both grids.
+struct ArchiveLayout {
+    let width: CGFloat
+    var compact: Bool { width <= 750 }
+    var drawer: Bool { width <= 850 }
+    var sidebar: CGFloat { drawer ? min(280, max(0, width - 32)) : width <= 1210 ? 180 : 192 }
+    var gutter: CGFloat {
+        switch width {
+        case ...370: 8
+        case ...750: 12
+        case ...850: 16
+        case ...1210: 20
+        default: 24
+        }
+    }
+    var searchWidth: CGFloat { min(360, floor(width * (width <= 980 ? 0.32 : 0.28) / 4) * 4) }
+    var columnGap: CGFloat { width <= 1210 ? 16 : 24 }
+    var rowGap: CGFloat { compact ? 16 : width <= 1210 ? 20 : 24 }
+    var tileHeight: CGFloat { width <= 370 ? 108 : compact ? 120 : 128 }
+    var minimumTileWidth: CGFloat {
+        switch width {
+        case ...750: 144
+        case ...980: 152
+        case ..<1650: 168
+        default: 184
+        }
+    }
+
+    /// Page width already excludes a pinned sidebar.
+    func grid(pageWidth: CGFloat, zoom: CGFloat) -> (columns: Int, box: CGSize) {
+        let available = max(0, pageWidth - 2 * gutter)
+        let count = max(1, Int((available + columnGap) / (minimumTileWidth * zoom + columnGap)))
+        let cell = (available - CGFloat(count - 1) * columnGap) / CGFloat(count)
+        return (count, CGSize(width: cell.rounded(.down), height: tileHeight * zoom))
+    }
+}
+
+extension EnvironmentValues {
+    @Entry var archiveLayout = ArchiveLayout(width: 1280)
+    var compactLayout: Bool { archiveLayout.compact }
+}
 
 extension View {
     /// Hand cursor on macOS (links, tags, thumbnails).
@@ -120,29 +150,58 @@ extension View {
     }
     func pageBackground() -> some View { background(Theme.background.ignoresSafeArea()) }
 
-    /// A "gruze" box: sage body, 1px border, a 1px light line along the top edge. No drop shadow —
-    /// boxes sit flat on the page; only artwork casts shadows.
     func card(_ padding: CGFloat = Space.l) -> some View {
         self.padding(padding)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(RoundedRectangle(cornerRadius: Theme.cardRadius).fill(Theme.surface))
-            .overlay(alignment: .top) {
-                Rectangle().fill(Theme.highlight).frame(height: 1).padding(.horizontal, Theme.cardRadius).padding(.top, 1)
+            .background {
+                RoundedRectangle(cornerRadius: Theme.cardRadius)
+                    .fill(Theme.surface)
+                    .shadow(color: Color(hex: 0x1F321B).opacity(0.15), radius: 2.5, y: 2)
             }
-            .overlay(RoundedRectangle(cornerRadius: Theme.cardRadius).stroke(Theme.border, lineWidth: 1))
+            .overlay(RoundedRectangle(cornerRadius: Theme.cardRadius).strokeBorder(Color(hex: 0x9AA998)))
+            .topHighlight()
     }
 
-    /// The soft shadow DA put under every thumbnail and the full-size image.
-    func thumbShadow() -> some View {
-        self.compositingGroup().shadow(color: .black.opacity(0.32), radius: 2.5, x: 0, y: 1.5)
+    /// Use the gap around the existing side column without resizing the neighbor previews.
+    func metadataPanel() -> some View {
+        self.padding(.vertical, Space.m).background {
+            RoundedRectangle(cornerRadius: Theme.cardRadius)
+                .fill(Theme.surfaceSunk)
+                .overlay(RoundedRectangle(cornerRadius: Theme.cardRadius).strokeBorder(Theme.rule))
+                .topHighlight()
+                .shadow(color: Theme.softShadow, radius: 1, y: 1)
+                .padding(.horizontal, -Space.m)
+        }
     }
 
-    /// Sunken text field: paper fill, sage border, teal border while focused.
-    func fieldChrome(focused: Bool = false) -> some View {
+    func topHighlight(_ color: Color = Theme.highlight) -> some View {
+        overlay(alignment: .top) {
+            color.frame(height: 1).padding(.horizontal, Theme.cardRadius).padding(.top, 1)
+                .allowsHitTesting(false)
+        }
+    }
+
+    func thumbShadow(hover: Bool = false) -> some View {
+        self.overlay {
+            Rectangle().stroke(hover ? .white : Color(hex: 0x344C36).opacity(0.21), lineWidth: hover ? 2 : 1)
+                .allowsHitTesting(false)
+        }
+        .compositingGroup()
+        .shadow(color: hover ? Color(hex: 0x142115).opacity(0.6) : Color(hex: 0x172116).opacity(0.4),
+                radius: 2, y: hover ? 1 : 2)
+    }
+
+    func fieldChrome(focused: Bool = false, height: CGFloat = Space.control, fill: Color = Theme.field) -> some View {
         self.padding(.horizontal, Space.s).padding(.vertical, Space.xs)
-            .frame(minHeight: Space.control)   // same height as a button, so a field and a button sit flush in a row
-            .background(RoundedRectangle(cornerRadius: 4).fill(Theme.paper))
-            .overlay(RoundedRectangle(cornerRadius: 4).stroke(focused ? Theme.link : Theme.border, lineWidth: 1))
+            .frame(minHeight: height)
+            .background(RoundedRectangle(cornerRadius: Theme.cardRadius).fill(fill.shadow(.inner(color: Theme.softShadow, radius: 1, y: 1))))
+            .overlay(RoundedRectangle(cornerRadius: Theme.cardRadius).strokeBorder(focused ? Theme.linkHover : Theme.border, lineWidth: focused ? 2 : 1))
+    }
+
+    func tagChip(hover: Bool = false) -> some View {
+        self.padding(.horizontal, Space.s).frame(minHeight: 24)
+            .background(hover ? Theme.surfaceHover : Color(hex: 0xE4ECDF), in: RoundedRectangle(cornerRadius: Theme.cardRadius))
+            .overlay(RoundedRectangle(cornerRadius: Theme.cardRadius).strokeBorder(Theme.rule))
     }
 }
 
@@ -156,9 +215,9 @@ struct ZFont: ViewModifier {
 }
 extension View {
     func zfont(_ size: CGFloat, _ weight: Font.Weight = .regular) -> some View { modifier(ZFont(size: size, weight: weight, display: false)) }
-    /// Trebuchet heading, tight tracking like the site's titles.
+    /// Trebuchet heading.
     func dfont(_ size: CGFloat, _ weight: Font.Weight = .bold) -> some View {
-        modifier(ZFont(size: size, weight: weight, display: true)).kerning(size >= 20 ? -0.6 : 0)
+        modifier(ZFont(size: size, weight: weight, display: true))
     }
 }
 
@@ -183,11 +242,12 @@ struct LinkText: View {
     }
 }
 
-/// Section heading ("Browse", "Details") — bold Tahoma-like, spaced, with the site's white emboss.
+/// Sidebar and section heading.
 struct SectionLabel: View {
     let text: String
     var body: some View {
-        Text(text).zfont(12, .bold).kerning(0.6).foregroundStyle(Theme.text)
+        Text(text).zfont(14, .bold).foregroundStyle(Color(hex: 0x2D3D37))
+            .frame(minHeight: 20)
             .shadow(color: .white.opacity(0.6), radius: 0, x: 0, y: 1)
     }
 }
@@ -209,7 +269,7 @@ struct Field: View {
     @FocusState private var focused: Bool
     var body: some View {
         VStack(alignment: .leading, spacing: Space.xs) {
-            Text(title).zfont(11, .bold).foregroundStyle(Theme.muted)
+            Text(title).zfont(12, .bold).foregroundStyle(Theme.text)
             TextField("", text: $text, axis: .vertical).lineLimit(lines...).textFieldStyle(.plain).zfont(13)
                 .foregroundStyle(tint)
                 .focused($focused)
@@ -220,48 +280,54 @@ struct Field: View {
     }
 }
 
-/// Page heading row: Trebuchet title + muted count + trailing controls, then a rule.
+/// Page title, count and actions share the same baseline across sections.
 struct PageHeader<Trailing: View>: View {
+    @Environment(\.compactLayout) private var compact
     let title: String
     var subtitle: String? = nil
     @ViewBuilder var trailing: Trailing
     var body: some View {
         VStack(alignment: .leading, spacing: Space.m) {
             ViewThatFits(in: .horizontal) {
-                HStack(alignment: .center, spacing: Space.m) { titleRow; Spacer(minLength: Space.l); HStack(spacing: Space.s) { trailing } }
-                VStack(alignment: .leading, spacing: Space.m) { titleRow; HStack(spacing: Space.s) { trailing } }
+                HStack(spacing: Space.m) { titleRow; Spacer(minLength: 0); HStack(spacing: Space.s) { trailing } }
+                VStack(alignment: .leading, spacing: Space.s) {
+                    titleRow
+                    FlowLayout(spacing: Space.s, lineSpacing: Space.s) { trailing }
+                }
             }
             Rule()
         }
-        // Pages stack items 16 apart; the header adds 8 so page content always starts a full section
-        // gap (24) under the rule — on every page, gallery included.
-        .padding(.bottom, Space.s)
+        .padding(.bottom, compact ? 0 : Space.xs)
     }
+
     private var titleRow: some View {
-        HStack(alignment: .firstTextBaseline, spacing: Space.s) {
-            Text(title).dfont(24).foregroundStyle(Theme.text).lineLimit(1).fixedSize()
-                .shadow(color: .white.opacity(0.7), radius: 0, x: 0, y: 1)
+        HStack(alignment: .firstTextBaseline, spacing: compact ? Space.s : Space.m) {
+            Text(title).dfont(compact ? 20 : 24).foregroundStyle(Theme.text).lineLimit(1).fixedSize()
+                .shadow(color: Color(hex: 0xF4FFF0), radius: 0, y: 1)
                 .accessibilityIdentifier("pageTitle")
-            if let subtitle { Text(subtitle).zfont(12).foregroundStyle(Theme.muted).lineLimit(1).fixedSize().accessibilityIdentifier("pageSubtitle") }
+            if let subtitle {
+                Text(subtitle).zfont(12).foregroundStyle(Theme.muted).lineLimit(1)
+                    .accessibilityIdentifier("pageSubtitle")
+            }
         }
+        .frame(minHeight: compact ? 28 : 32)
     }
 }
 
 extension View {
-    /// The one page frame: 24 left/right/top (so the page title lines up with "Browse" in the sidebar),
-    /// 32 at the bottom so the last row never sits on the window edge.
-    /// On a phone the sides drop to 16, so cards keep their width.
     func pageInsets() -> some View { modifier(PageInsets()) }
 }
 
 private struct PageInsets: ViewModifier {
-    @Environment(\.compactLayout) private var compact
+    @Environment(\.archiveLayout) private var layout
     func body(content: Content) -> some View {
-        content.padding(.horizontal, compact ? Space.l : Space.xl).padding(.top, compact ? Space.l : Space.xl).padding(.bottom, Space.xxl)
+        content.padding(.horizontal, layout.gutter)
+            .padding(.top, layout.compact ? Space.m : Space.l)
+            .padding(.bottom, Space.xxl)
     }
 }
 
-/// A titled block: Trebuchet heading (+ optional trailing control), rule 8 below it, content 12 below
+/// A titled block: label (+ optional trailing control), rule 8 below it, content 12 below
 /// the rule. Used for every section on the post page so they all share one rhythm.
 struct SectionBlock<Trailing: View, Content: View>: View {
     let title: String
@@ -270,7 +336,7 @@ struct SectionBlock<Trailing: View, Content: View>: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .firstTextBaseline, spacing: Space.s) {
-                Text(title).dfont(16, .regular).foregroundStyle(Theme.text)
+                SectionLabel(text: title)
                 Spacer(minLength: Space.s)
                 trailing
             }
@@ -301,43 +367,56 @@ struct PageColumn<Content: View>: View {
     }
 }
 
-/// Button kinds: normal (light sage gradient), prominent (the yellow-green "Search Art" button),
-/// danger (normal chrome, red ink).
 enum SoftKind { case normal, prominent, danger }
 
 struct SoftButtonStyle: ButtonStyle {
     let kind: SoftKind
-    var hover: Bool = false
+    var square = false
     @Environment(\.isEnabled) private var enabled
+    @Environment(\.compactLayout) private var compact
+
     func makeBody(configuration: Configuration) -> some View {
-        let pressed = configuration.isPressed && enabled
-        let top = kind == .prominent ? Theme.goTop : Theme.buttonTop
-        let bottom = kind == .prominent ? Theme.goBottom : Theme.buttonBottom
-        return configuration.label
-            .padding(.horizontal, Space.m)
-            .frame(height: Space.control)
-            .foregroundStyle(enabled ? fg : Theme.faint)
-            .background(
-                RoundedRectangle(cornerRadius: 4)
-                    .fill(LinearGradient(colors: pressed ? [bottom, top] : [top, bottom], startPoint: .top, endPoint: .bottom))
-            )
-            .overlay(RoundedRectangle(cornerRadius: 4).stroke(border, lineWidth: 1))
-            .shadow(color: .black.opacity(enabled && !pressed ? 0.12 : 0), radius: 0, x: 0, y: 1)
-            .opacity(enabled ? 1 : 0.6)
-            .contentShape(RoundedRectangle(cornerRadius: 4))
+        let size: CGFloat = compact ? (square ? 40 : 36) : Space.control
+        configuration.label
+            .padding(.horizontal, square ? 0 : Space.m)
+            .frame(width: square ? size : nil)
+            .frame(minHeight: size)
+            .modifier(ArchiveButtonSurface(kind: kind, pressed: configuration.isPressed, enabled: enabled))
     }
-    private var fg: Color {
+}
+
+private struct ArchiveButtonSurface: ViewModifier {
+    let kind: SoftKind
+    let pressed: Bool
+    let enabled: Bool
+    @State private var hovered = false
+
+    func body(content: Content) -> some View {
+        let hover = enabled && hovered
+        let primary = kind == .prominent
+        let top = primary ? (hover ? Color(hex: 0xF5FFA1) : Theme.goTop) : (hover ? Color(hex: 0xF9FFF3) : Theme.buttonTop)
+        let bottom = primary ? (hover ? Color(hex: 0xC8E550) : Theme.goBottom) : (hover ? Color(hex: 0xDEE9D9) : Theme.buttonBottom)
+        let border = primary ? (hover ? Color(hex: 0x768B31) : Theme.goBorder) : (hover ? Color(hex: 0x6D8576) : Theme.border)
+        let shape = RoundedRectangle(cornerRadius: Theme.cardRadius)
+        content
+            .foregroundStyle(ink(hover))
+            .shadow(color: Theme.highlight, radius: 0, y: 1)
+            .background {
+                shape.fill(LinearGradient(colors: pressed ? [bottom, top] : [top, bottom], startPoint: .top, endPoint: .bottom))
+                    .shadow(color: Theme.ruleLight, radius: 0, y: 1)
+            }
+            .overlay(shape.strokeBorder(border))
+            .topHighlight(pressed ? Theme.softShadow : Theme.highlight)
+            .opacity(enabled ? 1 : 0.52)
+            .contentShape(shape)
+            .onHover { hovered = $0 }
+    }
+
+    private func ink(_ hover: Bool) -> Color {
         switch kind {
-        case .normal:    return hover ? Theme.linkHover : Theme.text
-        case .prominent: return Theme.goText
+        case .normal:    return hover ? Theme.linkHover : Theme.buttonText
+        case .prominent: return hover ? Color(hex: 0x253F21) : Theme.goText
         case .danger:    return Theme.danger
-        }
-    }
-    private var border: Color {
-        switch kind {
-        case .prominent: return Theme.goBorder
-        case .danger:    return hover ? Theme.danger.opacity(0.6) : Theme.buttonBorder
-        case .normal:    return hover ? Theme.faint : Theme.buttonBorder
         }
     }
 }
@@ -349,17 +428,15 @@ struct GlassButton: View {
     var prominent = false
     var tint: Color? = nil
     let action: () -> Void
-    @State private var hover = false
     private var kind: SoftKind { tint == Theme.danger ? .danger : (prominent ? .prominent : .normal) }
     var body: some View {
         Button(action: action) {
-            HStack(spacing: Space.iconLabel) {
-                if let symbol { Image(systemName: symbol).font(.system(size: 11, weight: .semibold)) }
+            HStack(spacing: Space.s) {
+                if let symbol { Image(systemName: symbol).font(.system(size: 14, weight: .medium)) }
                 Text(title)
-            }.zfont(12).lineLimit(1).fixedSize()
+            }.zfont(12, kind == .prominent ? .bold : .regular).lineLimit(1).fixedSize()
         }
-        .buttonStyle(SoftButtonStyle(kind: kind, hover: hover))
-        .onHover { hover = $0 }
+        .buttonStyle(SoftButtonStyle(kind: kind))
         .linkPointer()
     }
 }
@@ -370,21 +447,19 @@ struct GlassIconButton: View {
     var label: String? = nil
     var tint: Color? = nil
     let action: () -> Void
-    @State private var hover = false
     private var kind: SoftKind { tint == Theme.danger ? .danger : .normal }
     var body: some View {
         Button(action: action) {
             if let label {
-                HStack(spacing: Space.iconLabel) {
-                    Image(systemName: symbol).font(.system(size: 11, weight: .semibold))
+                HStack(spacing: Space.s) {
+                    Image(systemName: symbol).font(.system(size: 14, weight: .medium))
                     Text(label)
-                }.zfont(12).lineLimit(1).fixedSize()
+                }.zfont(12, kind == .prominent ? .bold : .regular).lineLimit(1).fixedSize()
             } else {
-                Image(systemName: symbol).font(.system(size: 12, weight: .semibold)).frame(height: 15)
+                Image(systemName: symbol).font(.system(size: 14, weight: .medium)).frame(height: 15)
             }
         }
-        .buttonStyle(SoftButtonStyle(kind: kind, hover: hover))
-        .onHover { hover = $0 }
+        .buttonStyle(SoftButtonStyle(kind: kind, square: label == nil))
         .linkPointer()
     }
 }

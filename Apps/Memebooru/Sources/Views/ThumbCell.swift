@@ -8,6 +8,7 @@ struct ThumbCell: View {
     @Environment(Library.self) private var library
     let meme: Meme
     let size: CGSize
+    var hover = false
     @State private var image: PlatformImage?
 
     private var fileURL: URL? { library.primaryAsset(of: meme.id).flatMap { library.fileURL($0) } }
@@ -23,7 +24,7 @@ struct ThumbCell: View {
                         .background(Theme.menu.opacity(0.8), in: RoundedRectangle(cornerRadius: 2)).padding(Space.xs)
                 }
             }
-            .thumbShadow()
+            .thumbShadow(hover: hover)
             .task(id: meme.id) {
                 if meme.kind == .image || meme.kind == .video, image == nil { image = await library.loadThumbnail(meme) }
             }
@@ -59,7 +60,7 @@ struct ThumbCell: View {
         case .text, .article:
             LitCard(label: meme.kind == .article ? "ARTICLE" : "TEXT") {
                 Text((meme.textVerbatim ?? meme.textExact ?? "…").trimmingCharacters(in: .whitespacesAndNewlines))
-                    .zfont(12).foregroundStyle(Color(hex: 0x222222))
+                    .zfont(12).foregroundStyle(Theme.text)
                     .lineSpacing(1)
                     .minimumScaleFactor(0.7)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -78,14 +79,14 @@ struct LitCard<Content: View>: View {
     @ViewBuilder var content: Content
     var body: some View {
         HStack(spacing: 0) {
-            Text(label).font(.custom("Georgia", fixedSize: 8)).kerning(1.2).foregroundStyle(Color(hex: 0x7E8B7F))
+            Text(label).font(.custom("Georgia", fixedSize: 8)).kerning(1.2).foregroundStyle(Theme.muted)
                 .fixedSize().rotationEffect(.degrees(-90))
                 .frame(width: 16).frame(maxHeight: .infinity)
-                .background(Color(hex: 0xB9C3B5))
-                .overlay(alignment: .trailing) { Color(hex: 0xA6B2A6).frame(width: 1) }
+                .background(Theme.background)
+                .overlay(alignment: .trailing) { Theme.rule.frame(width: 1) }
             content
         }
-        .background(Color(hex: 0xCDD5C9))
+        .background(Theme.paper)
     }
 }
 
@@ -99,7 +100,7 @@ struct CardPreview: View {
         case .text, .article:
             LitCard(label: meme.kind == .article ? "ARTICLE" : "TEXT") {
                 Text((meme.textVerbatim ?? meme.textExact ?? "…").trimmingCharacters(in: .whitespacesAndNewlines))
-                    .zfont(11).foregroundStyle(Color(hex: 0x222222)).minimumScaleFactor(0.6)
+                    .zfont(11).foregroundStyle(Theme.text).minimumScaleFactor(0.6)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading).padding(Space.xs)
             }
         case .audio:

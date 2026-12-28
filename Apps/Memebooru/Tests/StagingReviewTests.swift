@@ -4,6 +4,24 @@ import SwiftUI
 import MemebooruCore
 @testable import Memebooru
 
+@Test @MainActor func galleryGridFitsPageAtAllZoomLevels() {
+    for width: CGFloat in [320, 370, 390, 750, 751, 850, 851, 980, 1210, 1211, 1280, 1440, 1650, 1920] {
+        let layout = ArchiveLayout(width: width)
+        let page = width - (layout.drawer ? 0 : layout.sidebar)
+        let available = page - 2 * layout.gutter
+        for zoom in Theme.zoomSteps {
+            let (n, box) = layout.grid(pageWidth: page, zoom: zoom)
+            let used = CGFloat(n) * box.width + CGFloat(n - 1) * layout.columnGap
+            #expect(n >= 1 && box.width > 0)
+            #expect(used <= available && available - used < CGFloat(n))
+            #expect(box.height == layout.tileHeight * zoom)
+        }
+        let columns = layout.grid(pageWidth: page, zoom: 1).columns
+        if width <= 390 { #expect(columns == 2) }
+        if width == 1440 { #expect(columns == 6) }
+    }
+}
+
 /// The app's model driven the way the screens drive it — on a throwaway collection, never the real one.
 @MainActor
 final class AppFixture {

@@ -52,9 +52,10 @@ struct EmptyState: View {
         VStack(spacing: Space.s) {
             Image(systemName: icon).font(.system(size: 34, weight: .light)).foregroundStyle(Theme.faint)
                 .padding(.bottom, Space.xs)
-            Text(title).dfont(18).foregroundStyle(Theme.text).accessibilityIdentifier("emptyState")
+            Text(title).dfont(20).foregroundStyle(Theme.text).accessibilityIdentifier("emptyState")
+                .shadow(color: .white.opacity(0.65), radius: 0, y: 1)
             if let subtitle {
-                Text(subtitle).zfont(12).foregroundStyle(Theme.muted)
+                Text(subtitle).zfont(14).foregroundStyle(Theme.muted)
                     .multilineTextAlignment(.center).frame(maxWidth: 380)
             }
         }

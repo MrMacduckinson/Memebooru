@@ -32,7 +32,7 @@ struct XLoginView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, Space.l).padding(.vertical, Space.s)
                 .background(Theme.sidebar)
-                .overlay(alignment: .top) { Theme.sidebarRule.frame(height: 1) }
+                .overlay(alignment: .top) { Theme.rule.frame(height: 1) }
         }
         .preferredColorScheme(.light)
         .frame(minWidth: 480, minHeight: 640)

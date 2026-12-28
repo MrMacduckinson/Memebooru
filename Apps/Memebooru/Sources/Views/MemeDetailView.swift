@@ -43,6 +43,7 @@ struct MemeDetailView: View {
                             sideColumn(meme)
                                 .frame(width: wide ? side : nil)
                                 .frame(maxWidth: wide ? nil : .infinity, alignment: .leading)
+                                .metadataPanel()
                         }
                     }
                     .pageInsets()
@@ -93,7 +94,7 @@ struct MemeDetailView: View {
 
     private func breadcrumb(_ meme: Meme) -> some View {
         HStack(spacing: Space.xs) {
-            LinkText(text: "‹ Posts", size: 12) { library.popDetail() }.accessibilityIdentifier("postBack")
+            LinkText(text: "← Posts", size: 14, weight: .bold) { library.popDetail() }.accessibilityIdentifier("postBack")
             Text("/").zfont(12).foregroundStyle(Theme.faint)
             LinkText(text: meme.kind.categoryName, size: 12) { library.search(tag: meme.kind.kindTag) }
         }
@@ -135,7 +136,7 @@ struct MemeDetailView: View {
                 .textFieldStyle(.plain)
                 .zfont(17)
                 .lineSpacing(4)
-                .foregroundStyle(Color(hex: 0x222222))
+                .foregroundStyle(Theme.text)
                 .onSubmit(saveFields)
                 .frame(maxWidth: Theme.fieldMaxWidth, alignment: .leading)
                 .padding(.horizontal, Space.xl).padding(.vertical, Space.xl)
@@ -167,8 +168,8 @@ struct MemeDetailView: View {
             }
             .padding(Space.m)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(RoundedRectangle(cornerRadius: 4).fill(Color(hex: 0xE4EEF1)))
-            .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color(hex: 0xB9CDD4)))
+            .background(RoundedRectangle(cornerRadius: 4).fill(Theme.paper))
+            .overlay(RoundedRectangle(cornerRadius: 4).stroke(Theme.rule))
         } else if let p = primary, p.compatibility(kind: meme.kind) == .uncommon,
                   let target = FormatPolicy.popularTarget(kind: meme.kind, ext: p.ext, codecs: p.codecs) {
             VStack(alignment: .leading, spacing: Space.s) {
@@ -204,6 +205,7 @@ struct MemeDetailView: View {
                     .overlay(Image(systemName: meme.kind.symbol).font(.system(size: 18)).foregroundStyle(Theme.muted))
                 VStack(alignment: .leading, spacing: Space.xs) {
                     Text(title(meme)).dfont(24).foregroundStyle(Theme.text).lineLimit(2)
+                        .shadow(color: .white.opacity(0.65), radius: 0, y: 1)
                         .accessibilityIdentifier("postTitle")
                         .shadow(color: .white.opacity(0.7), radius: 0, x: 0, y: 1)
                     HStack(spacing: Space.xs) {
@@ -281,7 +283,7 @@ struct MemeDetailView: View {
                         .fieldChrome()
                         .frame(maxWidth: Theme.fieldMaxWidth)
                 } else {
-                    TagLine(tags: list, size: 13, onRemove: { library.removeTag(id, $0.name); tags = library.tags(of: id) })
+                    TagLine(tags: list, onRemove: { library.removeTag(id, $0.name); tags = library.tags(of: id) })
                 }
             }
         }
@@ -306,16 +308,12 @@ struct MemeDetailView: View {
                 ShareLink(item: url) {
                     HStack(spacing: Space.s) {
                         Image(systemName: "square.and.arrow.up").font(.system(size: 16, weight: .medium))
-                        Text("Share").dfont(18, .regular)
+                        Text("Share").zfont(12, .bold)
                     }
-                    .foregroundStyle(Theme.link)
-                    .padding(.horizontal, Space.l).frame(height: 40)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(RoundedRectangle(cornerRadius: 4).fill(LinearGradient(colors: [Color(hex: 0xE3EDDB), Color(hex: 0xCCDBC2)], startPoint: .top, endPoint: .bottom)))
-                    .overlay(RoundedRectangle(cornerRadius: 4).stroke(Theme.buttonBorder))
+                    .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain).linkPointer()
+                .buttonStyle(SoftButtonStyle(kind: .prominent)).linkPointer()
             }
             VStack(alignment: .leading, spacing: Space.s) {
                 actionLink("Edit tags", "tag") { editingTags = true }
@@ -345,7 +343,7 @@ struct MemeDetailView: View {
     private func actionLink(_ title: String, _ symbol: String, danger: Bool = false, _ action: @escaping () -> Void) -> some View {
         HStack(spacing: Space.s) {
             Image(systemName: symbol).font(.system(size: 12)).foregroundStyle(danger ? Theme.danger : Theme.muted).frame(width: 16)
-            LinkText(text: title, color: danger ? Theme.danger : Theme.link, size: 13, weight: .bold, action: action)
+            LinkText(text: title, color: danger ? Theme.danger : Theme.link, size: 12, weight: .bold, action: action)
         }
     }
 
@@ -421,7 +419,7 @@ struct MemeDetailView: View {
 
     @ViewBuilder private func details(_ meme: Meme) -> some View {
         SectionBlock("Details") {
-            Grid(alignment: .leading, horizontalSpacing: Space.m, verticalSpacing: Space.xs) {
+            Grid(alignment: .leading, horizontalSpacing: Space.m, verticalSpacing: Space.s) {
                 row("Added", Date(timeIntervalSince1970: Double(meme.createdAt) / 1000).formatted(date: .long, time: .shortened))
                 if let a = library.primaryAsset(of: meme.id) {
                     if let n = a.originalName { row("File", n) }
@@ -433,7 +431,7 @@ struct MemeDetailView: View {
                     if let o = library.formats(of: meme.id).original {
                         row("Original", "\(o.formatLabel) · \(ByteCountFormatter.string(fromByteCount: o.bytes, countStyle: .file))")
                     }
-                    if let w = a.width, let h = a.height, w > 0, h > 0 { row("Resolution", "\(w)×\(h)") }
+                    if let w = a.width, let h = a.height, w > 0, h > 0 { row("Resolution", "\(w) × \(h)") }
                     if let ms = a.durationMs, ms > 0 { row("Duration", Duration.milliseconds(ms).formatted(.time(pattern: .minuteSecond))) }
                     row("File size", ByteCountFormatter.string(fromByteCount: a.bytes, countStyle: .file) + " · " + a.ext)
                     row("SHA-256", String(a.sha256.prefix(12)) + "…")
@@ -448,8 +446,9 @@ struct MemeDetailView: View {
 
     private func row(_ k: String, _ v: String) -> some View {
         GridRow(alignment: .firstTextBaseline) {
-            Text(k + ":").zfont(12).foregroundStyle(Theme.muted)
-            Text(v).zfont(12).foregroundStyle(Theme.text).textSelection(.enabled).lineLimit(2).truncationMode(.middle)
+            Text(k).zfont(12).foregroundStyle(Theme.muted)
+            Text(v).zfont(12, .bold).foregroundStyle(Theme.text).textSelection(.enabled).lineLimit(2).truncationMode(.middle)
+                .frame(maxWidth: .infinity, alignment: .trailing).multilineTextAlignment(.trailing)
         }
     }
 

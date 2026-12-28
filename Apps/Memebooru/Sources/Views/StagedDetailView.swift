@@ -6,16 +6,14 @@ import MemebooruCore
 /// A staged item in the Staging grid: the same cell as a post's in Posts.
 struct StagedGalleryCell: View {
     @Environment(Library.self) private var library
-    @Environment(\.zoom) private var zoom
     let item: StagedItem
-    let width: CGFloat
-    @State private var titleHover = false
+    let box: CGSize
+    @State private var hovered = false
 
     var body: some View {
-        let box = CGSize(width: width, height: GalleryCell.boxHeight * zoom)
-        VStack(spacing: Space.s) {
+        VStack(spacing: 0) {
             Button { open() } label: {
-                StagedArt(item: item, size: StagedArt.fitted(item, in: box, library: library))
+                StagedArt(item: item, size: StagedArt.fitted(item, in: box, library: library), hover: hovered)
                     .frame(width: box.width, height: box.height)
                     .contentShape(Rectangle())
                     .overlay(alignment: .topLeading) { if library.stagingSelecting { check } }
@@ -28,21 +26,11 @@ struct StagedGalleryCell: View {
                 Button("Discard", role: .destructive) { library.discard(item) }
             }
 
-            VStack(spacing: Space.xs / 2) {
-                Text(item.reviewTitle).zfont(12, .bold).lineLimit(1).truncationMode(.tail)
-                    .foregroundStyle(titleHover ? Theme.linkHover : Theme.link)
-                    .underline(titleHover)
-                    .onHover { titleHover = $0 }
-                    .onTapGesture { open() }
-                    .linkPointer()
-                HStack(spacing: Space.xs) {
-                    Text("in").foregroundStyle(Theme.text)
-                    LinkText(text: item.kind.categoryName, color: Theme.muted, size: 11) { library.stagingKind = item.kind }
-                }
-                .zfont(11)
-            }
-            .frame(width: width)
+            GalleryCaption(title: item.reviewTitle, kind: item.kind, width: item.info.width, height: item.info.height,
+                           hover: hovered, open: open, filter: { library.stagingKind = item.kind })
         }
+        .frame(width: box.width)
+        .onHover { hovered = $0 }
     }
 }
 
@@ -75,6 +63,7 @@ struct StagedArt: View {
     @Environment(Library.self) private var library
     let item: StagedItem
     let size: CGSize
+    var hover = false
 
     var body: some View {
         content
@@ -87,7 +76,7 @@ struct StagedArt: View {
                         .background(Theme.menu.opacity(0.8), in: RoundedRectangle(cornerRadius: 2)).padding(Space.xs)
                 }
             }
-            .thumbShadow()
+            .thumbShadow(hover: hover)
     }
 
     @ViewBuilder private var content: some View {
@@ -115,7 +104,7 @@ struct StagedArt: View {
         case .text, .article:
             LitCard(label: item.kind == .article ? "ARTICLE" : "TEXT") {
                 Text((item.textVerbatim ?? item.textExact ?? "…").trimmingCharacters(in: .whitespacesAndNewlines))
-                    .zfont(12).foregroundStyle(Color(hex: 0x222222)).lineSpacing(1).minimumScaleFactor(0.7)
+                    .zfont(12).foregroundStyle(Theme.text).lineSpacing(1).minimumScaleFactor(0.7)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     .padding(Space.s)
             }
@@ -210,17 +199,9 @@ struct StagedDetailView: View {
             GeometryReader { geo in
                 ScrollViewReader { proxy in
                     ScrollView {
-                        let wide = geo.size.width >= 900
-                        let layout = wide ? AnyLayout(HStackLayout(alignment: .top, spacing: Space.xxl))
-                                          : AnyLayout(VStackLayout(alignment: .leading, spacing: Space.xl))
                         VStack(alignment: .leading, spacing: Space.l) {
                             breadcrumb(item)
-                            layout {
-                                mainColumn(item, geo)
-                                sideColumn(item)
-                                    .frame(width: wide ? sideWidth : nil)
-                                    .frame(maxWidth: wide ? nil : .infinity, alignment: .leading)
-                            }
+                            columns(item, geo)
                         }
                         .pageInsets()
                     }
@@ -238,6 +219,18 @@ struct StagedDetailView: View {
         } else {
             Color.clear.pageBackground()
         }
+    }
+
+    private func columns(_ item: StagedItem, _ geo: GeometryProxy) -> some View {
+        let wide = geo.size.width >= 900
+        let layout = wide ? AnyLayout(HStackLayout(alignment: .top, spacing: Space.xxl))
+                          : AnyLayout(VStackLayout(alignment: .leading, spacing: Space.xl))
+        let main = mainColumn(item, geo)
+        let side = sideColumn(item)
+            .frame(width: wide ? sideWidth : nil)
+            .frame(maxWidth: wide ? nil : .infinity, alignment: .leading)
+            .metadataPanel()
+        return layout { main; side }
     }
 
     private var sideWidth: CGFloat { Theme.detailSidebarWidth * min(zoom, 1.2) }
@@ -273,7 +266,7 @@ struct StagedDetailView: View {
 
     private func breadcrumb(_ item: StagedItem) -> some View {
         HStack(spacing: Space.xs) {
-            LinkText(text: "‹ Staging", size: 12) { save(item); library.popDetail() }.accessibilityIdentifier("stagedBack")
+            LinkText(text: "← Staging", size: 14, weight: .bold) { save(item); library.popDetail() }.accessibilityIdentifier("stagedBack")
             Text("/").zfont(12).foregroundStyle(Theme.faint)
             LinkText(text: item.kind.categoryName, size: 12) { save(item); library.stagingKind = item.kind; library.popDetail() }
             if let n = library.shownStaged.firstIndex(where: { $0.id == item.id }) {
@@ -334,7 +327,7 @@ struct StagedDetailView: View {
         case .text, .article:
             TextField("", text: $textVerbatim, axis: .vertical)
                 .lineLimit(1...).textFieldStyle(.plain).zfont(17).lineSpacing(4)
-                .foregroundStyle(Color(hex: 0x222222))
+                .foregroundStyle(Theme.text)
                 .onSubmit { save(item) }
                 .frame(maxWidth: Theme.fieldMaxWidth, alignment: .leading)
                 .padding(.horizontal, Space.xl).padding(.vertical, Space.xl)
@@ -378,6 +371,7 @@ struct StagedDetailView: View {
                     .overlay(Image(systemName: item.kind.symbol).font(.system(size: 18)).foregroundStyle(Theme.muted))
                 VStack(alignment: .leading, spacing: Space.xs) {
                     Text(title(item)).dfont(24).foregroundStyle(Theme.text).lineLimit(2)
+                        .shadow(color: .white.opacity(0.65), radius: 0, y: 1)
                         .shadow(color: .white.opacity(0.7), radius: 0, x: 0, y: 1)
                         .accessibilityIdentifier("stagedTitle")
                     HStack(spacing: Space.xs) {
@@ -469,16 +463,12 @@ struct StagedDetailView: View {
             Button { library.commitAndAdvance(save(item)) } label: {
                 HStack(spacing: Space.s) {
                     Image(systemName: "checkmark").font(.system(size: 16, weight: .semibold))
-                    Text(item.willConvert && library.canConvert ? "Convert & commit" : "Commit").dfont(18, .regular)
+                    Text(item.willConvert && library.canConvert ? "Convert & commit" : "Commit").zfont(12, .bold)
                 }
-                .foregroundStyle(Theme.goText)
-                .padding(.horizontal, Space.l).frame(height: 40)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(RoundedRectangle(cornerRadius: 4).fill(LinearGradient(colors: [Theme.goTop, Theme.goBottom], startPoint: .top, endPoint: .bottom)))
-                .overlay(RoundedRectangle(cornerRadius: 4).stroke(Theme.goBorder))
+                .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain).linkPointer()
+            .buttonStyle(SoftButtonStyle(kind: .prominent)).linkPointer()
             .help("Add it to the collection and open the next one (⌘↩)")
             .accessibilityIdentifier("stagedCommit")
 
@@ -516,7 +506,7 @@ struct StagedDetailView: View {
                             _ action: @escaping () -> Void) -> some View {
         HStack(spacing: Space.s) {
             Image(systemName: symbol).font(.system(size: 12)).foregroundStyle(danger ? Theme.danger : Theme.muted).frame(width: 16)
-            LinkText(text: title, color: danger ? Theme.danger : Theme.link, size: 13, weight: .bold, action: action)
+            LinkText(text: title, color: danger ? Theme.danger : Theme.link, size: 12, weight: .bold, action: action)
                 .accessibilityIdentifier(id)
         }
     }
@@ -534,7 +524,7 @@ struct StagedDetailView: View {
 
     private func details(_ item: StagedItem) -> some View {
         SectionBlock("Details") {
-            Grid(alignment: .leading, horizontalSpacing: Space.m, verticalSpacing: Space.xs) {
+            Grid(alignment: .leading, horizontalSpacing: Space.m, verticalSpacing: Space.s) {
                 row("Staged", Date(timeIntervalSince1970: Double(item.addedAt) / 1000).formatted(date: .long, time: .shortened))
                 row("From", item.source)
                 if let n = item.originalName, item.kind != .tweet { row("File", n) }
@@ -543,7 +533,7 @@ struct StagedDetailView: View {
                     if let e = item.edit { row("Edited", Self.describe(e, kind: item.kind)) }
                     if let l = item.payload.composite?.layout { row("Combined", "\(library.staging?.parts(item).count ?? 0) pictures, \(l.arrangement.label.lowercased())") }
                 }
-                if let w = item.info.width, let h = item.info.height, w > 0, h > 0 { row("Resolution", "\(w)×\(h)") }
+                if let w = item.info.width, let h = item.info.height, w > 0, h > 0 { row("Resolution", "\(w) × \(h)") }
                 if let ms = item.info.durationMs, ms > 0 { row("Duration", Duration.milliseconds(ms).formatted(.time(pattern: .minuteSecond))) }
                 if item.kind != .tweet { row("File size", ByteCountFormatter.string(fromByteCount: item.bytes, countStyle: .file)) }
                 if case .tweet(let p) = item.payload {
@@ -556,8 +546,9 @@ struct StagedDetailView: View {
 
     private func row(_ k: String, _ v: String) -> some View {
         GridRow(alignment: .firstTextBaseline) {
-            Text(k + ":").zfont(12).foregroundStyle(Theme.muted)
-            Text(v).zfont(12).foregroundStyle(Theme.text).textSelection(.enabled).lineLimit(2).truncationMode(.middle)
+            Text(k).zfont(12).foregroundStyle(Theme.muted)
+            Text(v).zfont(12, .bold).foregroundStyle(Theme.text).textSelection(.enabled).lineLimit(2).truncationMode(.middle)
+                .frame(maxWidth: .infinity, alignment: .trailing).multilineTextAlignment(.trailing)
         }
     }
 }
