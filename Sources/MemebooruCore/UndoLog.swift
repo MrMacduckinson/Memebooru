@@ -83,13 +83,13 @@ public final class UndoLog: @unchecked Sendable {
     }
 
     public func undo(_ batchID: Int64) throws {
-        try db.transaction {
+        try collection.staging.fileTransaction { files in
             // reverse order; skip entries already restored individually
             let entries = try db.query("SELECT id, op, data FROM undo_entry WHERE batch_id = ? AND undone = 0 ORDER BY id DESC", [batchID]) {
                 ($0.int64("id"), $0.string("op"), $0.optString("data"))
             }
             for (eid, op, data) in entries {
-                try apply(op: op, data: data, batchID: batchID)
+                try apply(op: op, data: data, batchID: batchID, files: &files)
                 try db.run("UPDATE undo_entry SET undone = 1 WHERE id = ?", [eid])
             }
             try db.run("UPDATE undo_batch SET undone = 1 WHERE id = ?", [batchID])
@@ -98,30 +98,29 @@ public final class UndoLog: @unchecked Sendable {
 
     /// Restore one item. Marks the batch fully undone once its last remaining item is restored.
     public func restoreEntry(_ entryID: Int64) throws {
-        try db.transaction {
+        try collection.staging.fileTransaction { files in
             guard let e = try db.first("SELECT batch_id, op, data, undone FROM undo_entry WHERE id = ?", [entryID], {
                 (batch: $0.int64("batch_id"), op: $0.string("op"), data: $0.optString("data"), undone: $0.int("undone") != 0)
             }), !e.undone else { return }
-            try apply(op: e.op, data: e.data, batchID: e.batch)
+            try apply(op: e.op, data: e.data, batchID: e.batch, files: &files)
             try db.run("UPDATE undo_entry SET undone = 1 WHERE id = ?", [entryID])
             let remaining = try db.scalarInt("SELECT count(*) FROM undo_entry WHERE batch_id = ? AND undone = 0", [e.batch])
             if remaining == 0 { try db.run("UPDATE undo_batch SET undone = 1 WHERE id = ?", [e.batch]) }
         }
     }
 
-    private func apply(op: String, data: String?, batchID: Int64) throws {
+    private func apply(op: String, data: String?, batchID: Int64, files: inout StagingArea.FileChanges) throws {
         switch op {
         case "create_meme":                              // undo a creation → soft delete
             if let id = data { try collection.memes.delete(MemeID(id)) }
         case "delete_meme":                              // undo a deletion → restore
             if let id = data { try collection.memes.undelete(MemeID(id)) }
         case "stage_removed":                            // undo a discard → restore row + files
-            if let json = data, let d = json.data(using: .utf8),
-               let item = try? JSONDecoder().decode(StagedItemDTO.self, from: d) {
-                try collection.staging.restore(item.item, fromTrash: batchID)
-            }
+            guard let data else { throw CollectionError("missing discarded item") }
+            let item = try JSONDecoder().decode(StagedItemDTO.self, from: Data(data.utf8)).item
+            try collection.staging.restore(item, fromTrash: batchID, files: &files)
         case "stage_created":                            // undo a combine / split → drop what it made
-            if let id = data { try collection.staging.discard(id) }
+            if let id = data { try collection.staging.discard(id, files: &files) }
         default: break
         }
     }

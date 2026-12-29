@@ -67,5 +67,8 @@ import MemebooruCore
         #expect(TimeField.format(0) == "0:00.000" && TimeField.format(62_345) == "1:02.345")
         #expect(TimeField.parse("1:02.345") == 62_345 && TimeField.parse("2.5") == 2500 && TimeField.parse("0,25") == 250)
         #expect(TimeField.parse("abc") == nil && TimeField.parse("-1") == nil && TimeField.parse("1:2:3") == nil)
+        for invalid in [":2", "2:", "1::2", "nan", "inf", "1e100", "1e100:00"] {
+            #expect(TimeField.parse(invalid) == nil)
+        }
     }
 }

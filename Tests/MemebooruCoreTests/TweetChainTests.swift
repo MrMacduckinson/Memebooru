@@ -50,6 +50,31 @@ private struct Conversation: TweetSource, HTTPClient {
         #expect(lost.links.isEmpty && lost.missing == 1)
     }
 
+    @Test func failedChainCommitCanBeRetriedWithAllFiles() async throws {
+        let t = try TempCollection(), c = t.collection
+        let src = Conversation()
+        let importer = TweetImporter(staging: c.staging, source: src, http: src, archive: false)
+        let item = try await importer.stage(Conversation.root)
+        _ = await c.staging.stageChain(of: Conversation.root, under: item.id, loader: TweetChainLoader(source: src),
+                                       importer: importer, known: KnownTweets([Conversation.root.id]))
+        let chain = try c.staging.chain(of: item.id)
+        #expect(chain.count == 4)
+        try c.db.exec("""
+            CREATE TEMP TRIGGER reject_child BEFORE DELETE ON staged WHEN OLD.parent_id IS NOT NULL
+            BEGIN SELECT RAISE(ABORT, 'reject child'); END
+            """)
+        #expect(throws: (any Error).self) { try c.staging.commit(item.id) }
+        #expect(try c.memes.count() == 0)
+        #expect(try c.staging.list() == [item])
+        #expect(try c.staging.chain(of: item.id) == chain)
+        for draft in [item] + chain {
+            #expect(try MediaStore.sha256(of: c.staging.fileURL(draft)) == draft.sha256)
+        }
+        try c.db.exec("DROP TRIGGER reject_child")
+        _ = try c.staging.commit(item.id)
+        #expect(try c.memes.count() == 5)
+    }
+
     @Test func chainRidesAlongInStagingAndIsLinkedOnCommit() async throws {
         let t = try TempCollection()
         let c = t.collection

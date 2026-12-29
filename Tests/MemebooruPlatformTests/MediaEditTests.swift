@@ -53,6 +53,26 @@ private final class Temp: @unchecked Sendable {
 }
 
 @Suite(.serialized) struct MediaEditTests {
+    @Test func failedCropLeavesTheStagedFileAndOriginalIntact() throws {
+        let t = try Temp()
+        let crop = MediaEdit(crop: PixelRect(x: 0, y: 0, width: 8, height: 8))
+        let bad = t.dir.appendingPathComponent("broken.png")
+        try Data("invalid".utf8).write(to: bad)
+        let broken = try t.staging.add(file: bad, source: "test")
+        #expect(throws: (any Error).self) { try t.staging.applyEdit(broken.id, crop) }
+        #expect(try MediaStore.sha256(of: t.staging.fileURL(broken)) == broken.sha256)
+        #expect(t.staging.original(broken) == nil)
+
+        let file = try t.framed("source.png", 40, 40, inner: PixelRect(x: 4, y: 4, width: 32, height: 32), border: (0, 0, 0))
+        let item = try t.staging.add(file: file, source: "test")
+        let edited = try t.staging.applyEdit(item.id, crop)
+        try t.collection.db.exec("CREATE TRIGGER reject_update BEFORE UPDATE ON staged BEGIN SELECT RAISE(ABORT, 'test'); END")
+        #expect(throws: (any Error).self) { try t.staging.applyEdit(item.id, nil) }
+        #expect(try MediaStore.sha256(of: t.staging.fileURL(edited)) == edited.sha256)
+        #expect(try MediaStore.sha256(of: #require(t.staging.original(edited))) == item.sha256)
+        #expect(try t.staging.get(item.id) == edited)
+    }
+
     @Test func pictureBordersAreFoundCutAndUndone() throws {
         let t = try Temp()
         let inner = PixelRect(x: 24, y: 16, width: 200, height: 120)

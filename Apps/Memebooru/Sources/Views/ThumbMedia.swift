@@ -4,30 +4,69 @@ import MemebooruCore
 
 // MARK: - Animated GIF (autoplays in thumbnails)
 
+struct AnimatedGif: View {
+    let url: URL
+
+    var body: some View {
+        if url.pathExtension.lowercased() == "mp4" {
+            LoopingVideo(url: url).id(url)
+        } else {
+            GIFImage(url: url)
+        }
+    }
+}
+
 #if os(macOS)
 import AppKit
 
 /// NSImageView animates a multi-frame GIF for free. Fills the tile (thumbnails are sized to the gif's
 /// aspect, so there is no letterbox).
-struct AnimatedGif: NSViewRepresentable {
+private struct GIFImage: NSViewRepresentable {
     let url: URL
     func makeNSView(context: Context) -> NSImageView {
         let iv = NSImageView()
         iv.imageScaling = .scaleProportionallyUpOrDown
         iv.animates = true
         iv.canDrawSubviewsIntoLayer = true
-        iv.image = NSImage(contentsOf: url)
         return iv
     }
     func updateNSView(_ iv: NSImageView, context: Context) {
-        if iv.image == nil { iv.image = NSImage(contentsOf: url) }
+        guard context.coordinator.source != url else { return }
+        context.coordinator.source = url
+        iv.image = NSImage(contentsOf: url)
         iv.animates = true
     }
+    final class Coordinator { var source: URL? }
+    func makeCoordinator() -> Coordinator { Coordinator() }
 }
 #else
-struct AnimatedGif: View {   // iOS: fall back to the static poster
+import ImageIO
+
+private struct GIFImage: UIViewRepresentable {
     let url: URL
-    var body: some View { Color.black }
+
+    final class GIFView: UIImageView { var source: URL? }
+
+    func makeUIView(context: Context) -> GIFView {
+        let view = GIFView()
+        view.contentMode = .scaleAspectFit
+        view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        view.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+        return view
+    }
+
+    func updateUIView(_ view: GIFView, context: Context) {
+        guard view.source != url else { return }
+        view.source = url
+        view.image = nil
+        let status = CGAnimateImageAtURLWithBlock(url as CFURL, nil) { [weak view, url] _, image, stop in
+            guard let view, view.source == url else { stop.pointee = true; return }
+            view.image = UIImage(cgImage: image)
+        }
+        if status != 0 { view.image = UIImage(contentsOfFile: url.path) }
+    }
+
+    static func dismantleUIView(_ view: GIFView, coordinator: ()) { view.source = nil }
 }
 #endif
 
@@ -39,25 +78,27 @@ struct AnimatedGif: View {   // iOS: fall back to the static poster
 struct HoverVideo: View {
     /// nil until an uncommon video's playable preview exists: the poster alone is shown.
     let url: URL?
-    let poster: PlatformImage?
 
     @State private var hovering = false
     @State private var player: AVQueuePlayer?
     @State private var looper: AVPlayerLooper?
 
     var body: some View {
-        ZStack {
-            // No poster: whatever is underneath shows (a still that's still loading, or the tile's colour).
-            if let poster { Image(platform: poster).resizable().scaledToFill() }
+        Color.clear.overlay {
             if let player {
-                BarePlayerView(player: player, fill: true).allowsHitTesting(false).opacity(hovering ? 1 : 0)
+                BarePlayerView(player: player, fill: true).allowsHitTesting(false)
             }
         }
+        .contentShape(Rectangle())
         .onHover { h in
             hovering = h
-            if h { start() } else { player?.pause() }
+            if h { start() } else { teardown() }
         }
-        .onDisappear { teardown() }
+        .onChange(of: url) {
+            teardown()
+            if hovering { start() }
+        }
+        .onDisappear { hovering = false; teardown() }
     }
 
     private func start() {

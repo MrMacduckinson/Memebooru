@@ -576,16 +576,17 @@ public struct XImporter: Sendable {
                                     onItem: (@Sendable (FetchedTweet) -> Void)? = nil) async throws -> Progress {
         var progress = Progress()
         func page(cursor: String?, userID: String) async throws -> XClient.Page {
+            func fetch() async throws -> XClient.Page {
+                if feed == .likes { return try await client.likesPage(userID: userID, cursor: cursor) }
+                return try await client.bookmarksPage(cursor: cursor)
+            }
             var waits = 0
             while true {
                 do {
-                    do {
-                        return feed == .likes ? try await client.likesPage(userID: userID, cursor: cursor)
-                                              : try await client.bookmarksPage(cursor: cursor)
-                    } catch is XQueryOutdated {
+                    do { return try await fetch() }
+                    catch is XQueryOutdated {
                         try await client.discoverEndpoints()
-                        return feed == .likes ? try await client.likesPage(userID: userID, cursor: cursor)
-                                              : try await client.bookmarksPage(cursor: cursor)
+                        return try await fetch()
                     }
                 } catch let limited as XRateLimited {
                     waits += 1

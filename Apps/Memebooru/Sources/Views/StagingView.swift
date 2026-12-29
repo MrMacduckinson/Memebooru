@@ -219,11 +219,11 @@ struct StagedRow: View {
             }
             if expanded {
                 VStack(alignment: .leading, spacing: Space.m) {
-                    Field(title: "General tags", text: $userTags, tint: Theme.general, onCommit: save)
-                    Field(title: "Meta tags", text: $metaTags, tint: Theme.meta, onCommit: save)
-                    Field(title: "Text", text: $textExact, onCommit: save)
-                    Field(title: "Verbatim", text: $textVerbatim, onCommit: save)
-                    Field(title: "Context", text: $context, lines: 3, onCommit: save)
+                    Field(title: "General tags", text: $userTags, tint: Theme.general, onCommit: { save() })
+                    Field(title: "Meta tags", text: $metaTags, tint: Theme.meta, onCommit: { save() })
+                    Field(title: "Text", text: $textExact, onCommit: { save() })
+                    Field(title: "Verbatim", text: $textVerbatim, onCommit: { save() })
+                    Field(title: "Context", text: $context, lines: 3, onCommit: { save() })
                     HStack { Spacer(); GlassButton(title: "Save") { save() } }.frame(maxWidth: Theme.fieldMaxWidth)
                 }
                 .padding(.leading, compact || item.kind == .tweet ? 0 : thumbSide + Space.l)   // editor lines up with the text column
@@ -273,20 +273,21 @@ struct StagedRow: View {
 
     private var actions: some View {
         HStack(spacing: Space.s) {
-            GlassButton(title: item.willConvert && library.canConvert ? "Convert & commit" : "Commit", prominent: true) { save(); library.commit(item) }
+            GlassButton(title: item.willConvert && library.canConvert ? "Convert & commit" : "Commit", prominent: true) { if save() { library.commit(item) } }
             GlassIconButton(symbol: "trash", tint: Theme.danger) { library.discard(item) }
         }
     }
 
-    private func save() {
-        guard expanded else { return }
+    @discardableResult
+    private func save() -> Bool {
+        guard expanded else { return true }
         var i = item
         i.userTags = userTags.split(separator: " ").map(String.init)
         i.suggestedTags = metaTags.split(separator: " ").map(String.init)
         i.textExact = textExact.isEmpty ? nil : textExact
         i.textVerbatim = textVerbatim.isEmpty ? nil : textVerbatim
         i.context = context.isEmpty ? nil : context
-        library.updateStaged(i)
+        return i == item || library.updateStaged(i)
     }
 }
 

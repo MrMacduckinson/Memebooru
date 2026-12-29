@@ -8,6 +8,19 @@ import Testing
         try t.collection.staging.add(file: try t.file(name, name), source: "test")
     }
 
+    @Test func failedUndoLoggingCannotDeleteAPost() throws {
+        let t = try TempCollection(), c = t.collection
+        let post = Meme(kind: .text)
+        try c.memes.insert(post)
+        try c.db.exec("""
+            CREATE TEMP TRIGGER reject_log BEFORE INSERT ON undo_entry
+            BEGIN SELECT RAISE(ABORT, 'reject undo'); END
+            """)
+        #expect(throws: (any Error).self) { try c.deleteMeme(post.id) }
+        #expect(try c.memes.count() == 1)
+        #expect(try c.undo.lastUndoable() == nil)
+    }
+
     @Test func multiStepUndoIsStrictlyLIFOAcrossKinds() throws {
         let t = try TempCollection()
         let c = t.collection

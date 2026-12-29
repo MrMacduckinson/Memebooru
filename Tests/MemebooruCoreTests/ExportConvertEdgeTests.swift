@@ -39,6 +39,76 @@ import Testing
         #expect(f.lastPathComponent == "wrong.png")
     }
 
+    @Test func interruptedTranscodeLeavesNoPartialOutput() throws {
+        struct Interrupted: FFmpegRunner {
+            var empty = false
+            func probe(_ url: URL) throws -> MediaProbe { MediaProbe() }
+            func encoderNames() -> Set<String> { ["libmp3lame"] }
+            func ffmpeg(_ args: [String]) throws {
+                let path = URL(fileURLWithPath: try #require(args.last))
+                if empty { try Data().write(to: path); return }
+                try Data("partial".utf8).write(to: path)
+                throw TranscodeError("interrupted")
+            }
+        }
+        let dir = try outDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let source = dir.appendingPathComponent("source.wav")
+        let out = dir.appendingPathComponent("result.mp3")
+        let data = Data("complete".utf8)
+        try data.write(to: out)
+        let converter = FFmpegTranscoder(runner: Interrupted())
+        #expect(throws: TranscodeError.self) { try converter.convert(source, to: .mp3, dest: out, probe: nil) }
+        #expect(throws: TranscodeError.self) { try converter.edit(source, crop: nil, trim: nil, to: .mp3, dest: out) }
+        let empty = FFmpegTranscoder(runner: Interrupted(empty: true))
+        #expect(throws: TranscodeError.self) { try empty.convert(source, to: .mp3, dest: out, probe: nil) }
+        #expect(try Data(contentsOf: out) == data)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: dir.path) == ["result.mp3"])
+    }
+
+    @Test func converterFailureCannotDeleteTheDestination() throws {
+        let dir = try outDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let src = dir.appendingPathComponent("missing.jpg")
+        let marker = dir.appendingPathComponent("keep.png")
+        let data = Data("keep".utf8)
+        try data.write(to: marker)
+        let converter = FakePlatform.analyzer.converter
+        #expect(throws: (any Error).self) { try converter.convert(src, kind: .image, to: .png, dest: marker) }
+        #expect(try Data(contentsOf: marker) == data)
+        #expect(throws: (any Error).self) { try converter.convert(src, kind: .image, to: .png, dest: dir) }
+        #expect(try Data(contentsOf: marker) == data)
+    }
+
+    @Test func failedExportPreservesExistingFilesAndDirectories() throws {
+        let t = try TempCollection(), c = t.collection
+        let m = try imageMeme(t, "a.png", FakePictures.data("h"))
+        let out = try outDir()
+        defer { try? FileManager.default.removeItem(at: out) }
+        let old = Data("previous export".utf8)
+        let previous = out.appendingPathComponent("a.webp")
+        try old.write(to: previous)
+        #expect(throws: (any Error).self) { try c.export(m.id, as: .format(.webp), to: out, analyzer: FakePlatform.analyzer) }
+        #expect(try Data(contentsOf: previous) == old)
+        let folder = out.appendingPathComponent("a.png")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        let keep = folder.appendingPathComponent("keep")
+        try old.write(to: keep)
+        #expect(throws: (any Error).self) { try c.export(m.id, as: .stored, to: out) }
+        #expect(try Data(contentsOf: keep) == old)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: out.path).sorted() == ["a.png", "a.webp"])
+    }
+
+    @Test func exportCannotOverwriteTheMediaStore() throws {
+        let t = try TempCollection(), c = t.collection
+        let data = FakePictures.data("h")
+        let m = try imageMeme(t, "a.png", data)
+        let a = try #require(try c.memes.primaryAsset(of: m.id))
+        let source = c.media.url(sha256: a.sha256, ext: a.ext)
+        #expect(throws: CollectionError.self) { try c.export(m.id, as: .stored, to: source) }
+        #expect(try Data(contentsOf: source) == data)
+    }
+
     @Test func exportNameFallsBackToTextAndIsSanitized() throws {
         let t = try TempCollection()
         let c = t.collection

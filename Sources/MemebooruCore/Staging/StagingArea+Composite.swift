@@ -49,63 +49,53 @@ extension StagingArea {
             return parts.isEmpty ? nil : parts.joined(separator: "\n")
         }
         let extras = files.enumerated().map { StagedExtra(role: .part, order: $0.offset, url: $0.element) }
-        var item = try add(file: out, source: items[0].source, originalName: out.lastPathComponent, kind: .image,
-                           textExact: joined(\.textExact), textVerbatim: joined(\.textVerbatim), context: joined(\.context),
-                           payload: .composite(CompositePayload(layout: layout)), extras: extras)
-        // The parts' own tags (their year, not today's), plus "combined".
-        item.suggestedTags = Array(Set(items.flatMap { $0.suggestedTags } + [MemeKind.image.metaTag, compositeTag])).sorted()
-        item.userTags = Self.ordered(items.flatMap { $0.userTags })
-        try update(item)
+        return try fileTransaction { changes in
+            guard try items.allSatisfy({ try get($0.id) == $0 }) else { throw CollectionError("staged pictures changed") }
+            var item = try add(file: out, source: items[0].source, originalName: out.lastPathComponent, kind: .image,
+                               textExact: joined(\.textExact), textVerbatim: joined(\.textVerbatim), context: joined(\.context),
+                               payload: .composite(CompositePayload(layout: layout)), extras: extras)
+            changes.created.append(item.id)
+            // The parts' own tags (their year, not today's), plus "combined".
+            item.suggestedTags = Array(Set(items.flatMap { $0.suggestedTags } + [MemeKind.image.metaTag, compositeTag])).sorted()
+            item.userTags = Self.ordered(items.flatMap { $0.userTags })
+            try update(item)
 
-        guard undoable else {
-            for i in items { try discard(i.id) }
+            guard undoable else {
+                for i in items { try discard(i.id, files: &changes) }
+                return item
+            }
+            let batch = try collection.undo.begin(kind: "combine", summary: "Combine \(items.count) pictures")
+            for i in items { try discardToTrash(i.id, batch: batch, files: &changes) }
+            try collection.undo.record(batch, op: "stage_created", data: item.id)
+            try collection.undo.finish(batch, summary: "Combined \(items.count) pictures")
             return item
         }
-        let batch = try collection.undo.begin(kind: "combine", summary: "Combine \(items.count) pictures")
-        for i in items { try discardToTrash(i, batch: batch) }
-        try collection.undo.record(batch, op: "stage_created", data: item.id)
-        try collection.undo.finish(batch, summary: "Combined \(items.count) pictures")
-        return item
     }
 
     /// Draws a combined staged item again with another layout (or other parts order).
     @discardableResult
     public func recombine(_ id: String, layout: CompositeLayout, order: [Int]? = nil) throws -> StagedItem {
         guard let analyzer else { throw CollectionError("combining needs the media tools") }
-        guard var item = try get(id), item.payload.composite != nil else { throw CollectionError("not a combined picture") }
-        var files = parts(item)
+        guard let item = try get(id), item.payload.composite != nil else { throw CollectionError("not a combined picture") }
+        let files = parts(item)
         guard files.count >= 2 else { throw CollectionError("this combined picture has lost its parts") }
-        let dir = directory.appendingPathComponent(item.id, isDirectory: true)
-        let fm = FileManager.default
-        if let order {
-            guard order.sorted() == Array(files.indices) else { throw CollectionError("the new order must use every picture once") }
-            // Rename to the new order through temporary names (part_0 ↔ part_1 would collide).
-            let reordered = order.map { files[$0] }
-            var temps: [URL] = []
-            for (i, f) in reordered.enumerated() {
-                let t = dir.appendingPathComponent("reorder-\(i).\(f.pathExtension)")
-                try fm.moveItem(at: f, to: t); temps.append(t)
+        if let order, order.sorted() != Array(files.indices) { throw CollectionError("the new order must use every picture once") }
+        let ordered = order?.map { files[$0] } ?? files
+        let made = try CompositeRenderer(converter: analyzer.converter).render(ordered, layout: layout)
+        return try replacingFiles(of: item) { draft, updated in
+            let fm = FileManager.default
+            if order != nil {
+                for file in files { try fm.removeItem(at: draft.appendingPathComponent(file.lastPathComponent)) }
+                for (i, file) in ordered.enumerated() {
+                    try fm.copyItem(at: file, to: draft.appendingPathComponent("part_\(i).\(file.pathExtension)"))
+                }
             }
-            files = []
-            for (i, t) in temps.enumerated() {
-                let f = dir.appendingPathComponent("\(Asset.Role.part.rawValue)_\(i).\(t.pathExtension)")
-                try fm.moveItem(at: t, to: f); files.append(f)
-            }
+            let new = draft.appendingPathComponent("file.\(made.ext)")
+            try fm.removeItem(at: draft.appendingPathComponent(fileURL(item).lastPathComponent))
+            try made.data.write(to: new)
+            updated.payload = .composite(CompositePayload(layout: layout))
+            return new
         }
-        let made = try CompositeRenderer(converter: analyzer.converter).render(files, layout: layout)
-        let old = fileURL(item)
-        let new = dir.appendingPathComponent("file.\(made.ext)")
-        try? fm.removeItem(at: old)
-        try made.data.write(to: new, options: .atomic)
-        item.ext = made.ext
-        item.mime = MediaType.detect(ext: made.ext)?.mime ?? item.mime
-        item.sha256 = try MediaStore.sha256(of: new)
-        item.bytes = Int64(made.data.count)
-        item.info = analyzer.analyze(new, kind: .image)
-        if let n = item.originalName { item.originalName = MediaStore.fileName((n as NSString).deletingPathExtension, ext: made.ext) }
-        item.payload = .composite(CompositePayload(layout: layout))
-        try replaceFile(item)
-        return item
     }
 
     /// A combined staged item back into its separate pictures (each with the combined item's tags and
@@ -116,29 +106,63 @@ extension StagingArea {
         let files = parts(item)
         guard !files.isEmpty else { throw CollectionError("this combined picture has lost its parts") }
         let stem = item.originalName.map { ($0 as NSString).deletingPathExtension.replacingOccurrences(of: #" \+\d+$"#, with: "", options: .regularExpression) } ?? "part"
-        let batch = try collection.undo.begin(kind: "split", summary: "Split a combined picture")
-        var out: [StagedItem] = []
-        for (i, f) in files.enumerated() {
-            var p = try add(file: f, source: item.source, originalName: MediaStore.fileName("\(stem) \(i + 1)", ext: f.pathExtension), kind: .image,
-                            textExact: item.textExact, textVerbatim: item.textVerbatim, context: item.context)
-            p.suggestedTags = item.suggestedTags.filter { $0 != compositeTag }
-            p.userTags = item.userTags
-            try update(p)
-            try collection.undo.record(batch, op: "stage_created", data: p.id)
-            out.append(p)
+        return try fileTransaction { changes in
+            guard try get(id) == item else { throw CollectionError("staged picture changed") }
+            let batch = try collection.undo.begin(kind: "split", summary: "Split a combined picture")
+            var out: [StagedItem] = []
+            for (i, f) in files.enumerated() {
+                var p = try add(file: f, source: item.source, originalName: MediaStore.fileName("\(stem) \(i + 1)", ext: f.pathExtension), kind: .image,
+                                textExact: item.textExact, textVerbatim: item.textVerbatim, context: item.context)
+                changes.created.append(p.id)
+                p.suggestedTags = item.suggestedTags.filter { $0 != compositeTag }
+                p.userTags = item.userTags
+                try update(p)
+                try collection.undo.record(batch, op: "stage_created", data: p.id)
+                out.append(p)
+            }
+            try discardToTrash(item.id, batch: batch, files: &changes)
+            try collection.undo.finish(batch, summary: "Split into \(files.count) pictures")
+            return out
         }
-        try discardToTrash(item, batch: batch)
-        try collection.undo.finish(batch, summary: "Split into \(files.count) pictures")
-        return out
     }
 
-    /// After the primary file changed: its name, hash, size and measurements.
-    func replaceFile(_ i: StagedItem) throws {
-        try db.run("""
-            UPDATE staged SET sha256=?, ext=?, mime=?, bytes=?, width=?, height=?, duration_ms=?, dhash=?, phash=?, codecs=?,
-                              original_name=?, payload=?, edit=? WHERE id=?
-            """, [i.sha256, i.ext, i.mime, i.bytes, i.info.width, i.info.height, i.info.durationMs, i.info.dhash, i.info.phash,
-                  i.info.codecs, i.originalName, try i.payload.encodeJSON(), i.edit?.json, i.id])
+    /// Prepare a complete replacement off to the side. Keep the old directory until SQLite commits.
+    func replacingFiles(of item: StagedItem, prepare: (URL, inout StagedItem) throws -> URL) throws -> StagedItem {
+        guard let analyzer else { throw CollectionError("editing needs the media tools") }
+        let fm = FileManager.default
+        let live = directory.appendingPathComponent(item.id, isDirectory: true)
+        let draft = directory.appendingPathComponent(".draft-\(UUID())", isDirectory: true)
+        let backup = directory.appendingPathComponent(".previous-\(UUID())", isDirectory: true)
+        defer { try? fm.removeItem(at: draft) }
+        try fm.copyItem(at: live, to: draft)
+        var updated = item
+        let file = try prepare(draft, &updated)
+        updated.ext = file.pathExtension
+        updated.mime = MediaType.detect(url: file)?.mime ?? item.mime
+        updated.sha256 = try MediaStore.sha256(of: file)
+        updated.bytes = Int64(try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0)
+        updated.info = analyzer.analyze(file, kind: item.kind)
+        if let n = item.originalName { updated.originalName = MediaStore.fileName((n as NSString).deletingPathExtension, ext: updated.ext) }
+        do {
+            try db.transaction {
+                guard try get(item.id) == item else { throw CollectionError("staged item changed during the edit") }
+                try db.run("""
+                    UPDATE staged SET sha256=?, ext=?, mime=?, bytes=?, width=?, height=?, duration_ms=?, dhash=?, phash=?, codecs=?,
+                                      original_name=?, payload=?, edit=? WHERE id=?
+                    """, [updated.sha256, updated.ext, updated.mime, updated.bytes, updated.info.width, updated.info.height, updated.info.durationMs, updated.info.dhash, updated.info.phash,
+                          updated.info.codecs, updated.originalName, try updated.payload.encodeJSON(), updated.edit?.json, updated.id])
+                try fm.moveItem(at: live, to: backup)
+                try fm.moveItem(at: draft, to: live)
+            }
+        } catch {
+            if fm.fileExists(atPath: backup.path) {
+                if fm.fileExists(atPath: live.path) { try fm.moveItem(at: live, to: draft) }
+                try fm.moveItem(at: backup, to: live)
+            }
+            throw error
+        }
+        try? fm.removeItem(at: backup)
+        return updated
     }
 
     static func ordered(_ a: [String]) -> [String] {
@@ -191,7 +215,7 @@ extension Collection {
         }
         try undo.finish(batch, summary: "Split into \(parts.count) pictures")
         for p in parts {
-            try? analyzer?.ensureThumbnail(for: media.url(sha256: p.sha256, ext: p.ext), sha256: p.sha256, kind: .image, in: media)
+            _ = try? analyzer?.ensureThumbnail(for: media.url(sha256: p.sha256, ext: p.ext), sha256: p.sha256, kind: .image, in: media)
         }
         return made
     }
@@ -226,7 +250,7 @@ extension Collection {
             }
             try memes.update(meme)
         }
-        try? analyzer.ensureThumbnail(for: stored.url, sha256: stored.sha256, kind: .image, in: media)
+        _ = try? analyzer.ensureThumbnail(for: stored.url, sha256: stored.sha256, kind: .image, in: media)
         return primary
     }
 }

@@ -173,12 +173,16 @@ public final class StagingArea: @unchecked Sendable {
         }.sorted { ($0.role.rawValue, $0.order) < ($1.role.rawValue, $1.order) }
     }
 
-    public func update(_ item: StagedItem) throws {
-        try db.run(
-            "UPDATE staged SET text_exact=?, text_verbatim=?, context=?, payload=?, suggested_tags=?, user_tags=?, kind=?, convert=?, keep_original=? WHERE id=?",
-            [item.textExact, item.textVerbatim, item.context, try item.payload.encodeJSON(),
-             Self.json(item.suggestedTags), Self.json(item.userTags), item.kind.rawValue,
-             item.convert.map { $0 ? 1 : 0 }, item.keepOriginal.map { $0 ? 1 : 0 }, item.id])
+    @discardableResult
+    public func update(_ item: StagedItem) throws -> Bool {
+        try db.sync {
+            try db.run(
+                "UPDATE staged SET text_exact=?, text_verbatim=?, context=?, payload=?, suggested_tags=?, user_tags=?, kind=?, convert=?, keep_original=? WHERE id=?",
+                [item.textExact, item.textVerbatim, item.context, try item.payload.encodeJSON(),
+                 Self.json(item.suggestedTags), Self.json(item.userTags), item.kind.rawValue,
+                 item.convert.map { $0 ? 1 : 0 }, item.keepOriginal.map { $0 ? 1 : 0 }, item.id])
+            return db.changes == 1
+        }
     }
 
     // MARK: - Duplicates
@@ -228,23 +232,33 @@ public final class StagingArea: @unchecked Sendable {
     public func commit(_ id: String, tags overrideTags: [String]? = nil, defaultKind: TagKind = .normal, undoBatch: Int64? = nil,
                        convert: Bool? = nil, keepOriginal: Bool? = nil) throws -> Meme {
         let chain = try self.chain(of: id)
-        let meme = try commitOne(id, tags: overrideTags, defaultKind: defaultKind, undoBatch: undoBatch, convert: convert, keepOriginal: keepOriginal)
-        guard meme.kind == .tweet else { return meme }
-        // Its chain goes in with it; a chain tweet the collection got meanwhile is just linked.
-        var committed: Set<MemeID> = [meme.id]
-        for c in chain {
-            if case .tweet(let p) = c.payload, let existing = try collection.memes.memeForTweet(p.tweetID) {
-                committed.insert(existing); try discard(c.id); continue
+        func save() throws -> Meme {
+            let meme = try commitOne(id, tags: overrideTags, defaultKind: defaultKind, undoBatch: undoBatch,
+                                     convert: convert, keepOriginal: keepOriginal)
+            guard meme.kind == .tweet else { return meme }
+            var committed: Set<MemeID> = [meme.id]
+            for c in chain {
+                if case .tweet(let p) = c.payload, let existing = try collection.memes.memeForTweet(p.tweetID) {
+                    committed.insert(existing)
+                    try db.run("DELETE FROM staged WHERE id = ?", [c.id])
+                } else {
+                    committed.insert(try commitOne(c.id, defaultKind: .meta, undoBatch: undoBatch).id)
+                }
             }
-            committed.insert(try commitOne(c.id, defaultKind: .meta, undoBatch: undoBatch).id)
+            try collection.linkTweets(committed)
+            return meme
         }
-        try collection.linkTweets(committed)
+        // Keep every draft until the entire thread and its links are durable.
+        let meme = try chain.isEmpty ? save() : db.transaction(save)
+        removeFiles(id)
+        if meme.kind == .tweet { for c in chain { removeFiles(c.id) } }
         return meme
     }
 
     private func commitOne(_ id: String, tags overrideTags: [String]? = nil, defaultKind: TagKind = .normal, undoBatch: Int64? = nil,
                            convert: Bool? = nil, keepOriginal: Bool? = nil) throws -> Meme {
-        guard var item = try get(id) else { throw CollectionError("no staged item \(id)") }
+        guard let draft = try get(id) else { throw CollectionError("no staged item \(id)") }
+        var item = draft
         if let convert { item.convert = convert }
         if let keepOriginal { item.keepOriginal = keepOriginal }
         let src = fileURL(item)
@@ -256,8 +270,6 @@ public final class StagingArea: @unchecked Sendable {
         var primary: Asset
         var original: Asset?
         var stored: StoredFile
-        // Staged files moved into media so far: (where they are now, where they were) — put back if the commit fails.
-        var moved: [(URL, URL)] = []
         if item.willConvert, let target = item.popularTarget, let analyzer, analyzer.converter.canTranscode || target.group == .still {
             let base = item.originalName.map { ($0 as NSString).deletingPathExtension } ?? "converted"
             let converted = try analyzer.converter.convertToTemporary(src, kind: item.kind, to: target, name: base)
@@ -270,8 +282,7 @@ public final class StagingArea: @unchecked Sendable {
                             dhash: info.dhash, phash: info.phash, originalName: converted.lastPathComponent, codecs: info.codecs,
                             sourceSHA256: item.sha256, sourceExt: item.ext, sourceCodecs: item.info.codecs)
             if item.willKeepOriginal {
-                let orig = try collection.media.put(src, ext: item.ext, move: true)
-                moved.append((orig.url, src))
+                let orig = try collection.media.put(src, ext: item.ext)
                 original = Asset(memeID: meme.id, role: .original, sha256: orig.sha256, ext: orig.ext, mime: item.mime,
                                  width: item.info.width, height: item.info.height, durationMs: item.info.durationMs,
                                  bytes: orig.bytes, dhash: item.info.dhash, phash: item.info.phash,
@@ -282,15 +293,15 @@ public final class StagingArea: @unchecked Sendable {
             let source = item.edit == nil ? nil : self.original(item)
             let sourceSHA = try source.map { try MediaStore.sha256(of: $0) }
             let sourceExt = source.map { MediaStore.normalizeExt($0.pathExtension) }.flatMap { $0 == item.ext ? nil : $0 }
-            stored = try collection.media.put(src, ext: item.ext, move: true)
-            moved.append((stored.url, src))
+            stored = try collection.media.put(src, ext: item.ext)
             primary = Asset(memeID: meme.id, role: .primary, sha256: stored.sha256, ext: stored.ext, mime: item.mime,
                             width: item.info.width, height: item.info.height, durationMs: item.info.durationMs,
                             bytes: stored.bytes, dhash: item.info.dhash, phash: item.info.phash, originalName: item.originalName,
                             codecs: item.info.codecs, sourceSHA256: sourceSHA, sourceExt: sourceExt, edit: item.edit)
         }
         let extraFiles = extras(item)
-        do { try db.transaction {
+        try db.transaction {
+            guard try get(id) == draft else { throw CollectionError("staged item changed during commit") }
             try collection.memes.insert(meme)
             for t in tagNames {
                 // meta kind for auto-suggested type/year tags, `defaultKind` for the rest
@@ -300,8 +311,7 @@ public final class StagingArea: @unchecked Sendable {
             try collection.memes.addAsset(primary)
             if let original { try collection.memes.addAsset(original) }
             for e in extraFiles {
-                let st = try collection.media.put(e.url, move: true)
-                moved.append((st.url, e.url))
+                let st = try collection.media.put(e.url)
                 let mime = MediaType.detect(ext: st.ext)?.mime ?? "application/octet-stream"
                 var info = MediaInfo()
                 if let kind = MediaType.detect(ext: st.ext)?.kind { info = analyzer?.analyze(st.url, kind: kind) ?? MediaInfo() }
@@ -315,46 +325,77 @@ public final class StagingArea: @unchecked Sendable {
             if item.kind == .tweet, item.parentID == nil, case .tweet(let p) = meme.payload, p.waybackURL == nil, !p.url.isEmpty {
                 try collection.wayback.enqueue(meme.id, url: p.url)
             }
-        } } catch {
-            // Nothing was committed: copy the files back (media files may be shared) so the item can be fixed and retried.
-            for (now, was) in moved where !FileManager.default.fileExists(atPath: was.path) {
-                try? FileManager.default.copyItem(at: now, to: was)
-            }
-            throw error
         }
-        try? analyzer?.ensureThumbnail(for: stored.url, sha256: stored.sha256, kind: item.kind, in: collection.media)
-        try? FileManager.default.removeItem(at: directory.appendingPathComponent(id, isDirectory: true))
+        _ = try? analyzer?.ensureThumbnail(for: stored.url, sha256: stored.sha256, kind: item.kind, in: collection.media)
         return meme
     }
 
-    public func discard(_ id: String) throws {
-        for c in try chain(of: id) { try discard(c.id) }
-        try db.run("DELETE FROM staged WHERE id = ?", [id])
+    private func removeFiles(_ id: String) {
+        guard UUID(uuidString: id) != nil else { return }
         try? FileManager.default.removeItem(at: directory.appendingPathComponent(id, isDirectory: true))
     }
 
-    /// Reversible discard: move the item's files to a per-batch trash folder and drop the row.
-    func discardToTrash(_ item: StagedItem, batch: Int64) throws {
-        for c in try chain(of: item.id) { try discardToTrash(c, batch: batch) }
-        let fm = FileManager.default
-        let src = directory.appendingPathComponent(item.id, isDirectory: true)
-        let dst = trashRoot.appendingPathComponent(String(batch), isDirectory: true).appendingPathComponent(item.id, isDirectory: true)
-        if fm.fileExists(atPath: src.path) {
-            try fm.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try? fm.removeItem(at: dst)
-            try fm.moveItem(at: src, to: dst)
+    /// Keep folder changes reversible until SQLite has committed the whole operation.
+    struct FileChanges {
+        var created: [String] = []
+        var removed: [String] = []
+        var moved: [(from: URL, to: URL)] = []
+
+        mutating func move(_ from: URL, to: URL) throws {
+            try FileManager.default.moveItem(at: from, to: to)
+            moved.append((from, to))
+        }
+    }
+
+    func fileTransaction<T>(_ body: (inout FileChanges) throws -> T) throws -> T {
+        try db.sync {
+            var files = FileChanges()
+            do {
+                let value = try db.transaction { try body(&files) }
+                files.removed.forEach(removeFiles)
+                return value
+            } catch {
+                for move in files.moved.reversed() {
+                    try FileManager.default.moveItem(at: move.to, to: move.from)
+                }
+                files.created.forEach(removeFiles)
+                throw error
+            }
+        }
+    }
+
+    public func discard(_ id: String) throws {
+        try fileTransaction { try discard(id, files: &$0) }
+    }
+
+    func discard(_ id: String, files: inout FileChanges) throws {
+        guard try get(id) != nil else { return }
+        for c in try chain(of: id) { try discard(c.id, files: &files) }
+        try db.run("DELETE FROM staged WHERE id = ?", [id])
+        files.removed.append(id)
+    }
+
+    func discardToTrash(_ id: String, batch: Int64, files: inout FileChanges) throws {
+        guard let item = try get(id) else { throw CollectionError("no staged item \(id)") }
+        for c in try chain(of: id) { try discardToTrash(c.id, batch: batch, files: &files) }
+        let src = directory.appendingPathComponent(id, isDirectory: true)
+        let dst = trashRoot.appendingPathComponent(String(batch), isDirectory: true).appendingPathComponent(id, isDirectory: true)
+        if FileManager.default.fileExists(atPath: src.path) {
+            try FileManager.default.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try files.move(src, to: dst)
         }
         let json = String(decoding: try JSONEncoder().encode(StagedItemDTO(item: item)), as: UTF8.self)
         try collection.undo.record(batch, op: "stage_removed", data: json)
-        try db.run("DELETE FROM staged WHERE id = ?", [item.id])
+        try db.run("DELETE FROM staged WHERE id = ?", [id])
     }
 
-    /// Undo of a discard: move files back and re-insert the row.
-    func restore(_ item: StagedItem, fromTrash batch: Int64) throws {
-        let fm = FileManager.default
+    func restore(_ item: StagedItem, fromTrash batch: Int64, files: inout FileChanges) throws {
         let src = trashRoot.appendingPathComponent(String(batch), isDirectory: true).appendingPathComponent(item.id, isDirectory: true)
         let dst = directory.appendingPathComponent(item.id, isDirectory: true)
-        if fm.fileExists(atPath: src.path), !fm.fileExists(atPath: dst.path) { try fm.moveItem(at: src, to: dst) }
+        guard FileManager.default.fileExists(atPath: src.appendingPathComponent("file.\(item.ext)").path) else {
+            throw CollectionError("The discarded file is no longer in the trash.")
+        }
+        try files.move(src, to: dst)
         try insert(item)
     }
 

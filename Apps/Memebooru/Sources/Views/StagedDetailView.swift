@@ -80,9 +80,9 @@ struct StagedArt: View {
                     if failed { Image(systemName: item.kind.symbol).font(.system(size: 22)).foregroundStyle(Theme.faint) }
                     else { MBSpinner() }
                 }
-                if item.kind == .gif, let url, url.pathExtension.lowercased() == "gif" { AnimatedGif(url: url) }
+                if item.kind == .gif, let url { AnimatedGif(url: url).id(item.sha256) }
                 if item.kind == .video {
-                    HoverVideo(url: Library.avPlayable(ext: item.ext, codecs: item.info.codecs) ? url : nil, poster: nil)
+                    HoverVideo(url: Library.avPlayable(ext: item.ext, codecs: item.info.codecs) ? url : nil)
                 }
             }
         case .audio:
@@ -226,20 +226,19 @@ struct StagedDetailView: View {
 
     /// The item with this page's edits, saved.
     @discardableResult
-    private func save(_ item: StagedItem) -> StagedItem {
+    private func save(_ item: StagedItem) -> StagedItem? {
         var i = item
         i.userTags = userTags.split(separator: " ").map(String.init)
         i.suggestedTags = metaTags.split(separator: " ").map(String.init)
         i.textExact = textExact.isEmpty ? nil : textExact
         i.textVerbatim = textVerbatim.isEmpty ? nil : textVerbatim
         i.context = context.isEmpty ? nil : context
-        if i != item { library.updateStaged(i) }
-        return i
+        return i == item || library.updateStaged(i) ? i : nil
     }
 
     private func go(_ item: StagedItem, _ delta: Int) {
         guard let next = library.stagedNeighbor(of: item.id, delta) else { return }
-        save(item)
+        guard save(item) != nil else { return }
         library.openStaged = next.id
     }
 
@@ -247,9 +246,9 @@ struct StagedDetailView: View {
 
     private func breadcrumb(_ item: StagedItem) -> some View {
         HStack(spacing: Space.xs) {
-            LinkText(text: "← Staging", size: 14, weight: .bold) { save(item); library.popDetail() }.accessibilityIdentifier("stagedBack")
+            LinkText(text: "← Staging", size: 14, weight: .bold) { if save(item) != nil { library.popDetail() } }.accessibilityIdentifier("stagedBack")
             Text("/").zfont(12).foregroundStyle(Theme.faint)
-            LinkText(text: item.kind.categoryName, size: 12) { save(item); library.stagingKind = item.kind; library.popDetail() }
+            LinkText(text: item.kind.categoryName, size: 12) { if save(item) != nil { library.stagingKind = item.kind; library.popDetail() } }
             if let n = library.shownStaged.firstIndex(where: { $0.id == item.id }) {
                 Text("· \(n + 1) of \(library.shownStaged.count)").zfont(12).foregroundStyle(Theme.muted)
                     .accessibilityIdentifier("stagedPosition")
@@ -281,7 +280,7 @@ struct StagedDetailView: View {
                 artwork(item, url: url).thumbShadow()
             }
         case .audio:
-            if let url { MediaPlayer(url: url, isAudio: true) }
+            if let url { MediaPlayer(url: url, isAudio: true).id(item.sha256) }
         case .text, .article:
             TextField("", text: $textVerbatim, axis: .vertical)
                 .lineLimit(1...).textFieldStyle(.plain).zfont(17).lineSpacing(4)
@@ -299,7 +298,7 @@ struct StagedDetailView: View {
     @ViewBuilder private func artwork(_ item: StagedItem, url: URL?) -> some View {
         if item.kind == .video {
             if let url, Library.avPlayable(ext: item.ext, codecs: item.info.codecs) {
-                MediaPlayer(url: url, firstFrame: library.loader.firstFrame(item.sha256)).id(item.sha256)
+                MediaPlayer(url: url, frameKey: item.sha256).id(item.sha256)
             } else {
                 ZStack {
                     LoadedImage(key: "staged:" + item.sha256, fit: .fit, load: { await $0.loadStagedThumbnail(item) }) { _ in Theme.surfaceSunk }
@@ -308,7 +307,7 @@ struct StagedDetailView: View {
                 }
             }
         } else if item.kind == .gif, let url {
-            AnimatedGif(url: url)
+            AnimatedGif(url: url).id(item.sha256)
         } else if let url, let img = library.displayImage(url) {
             Image(platform: img).resizable().scaledToFit()
         } else {
@@ -354,7 +353,7 @@ struct StagedDetailView: View {
                         .accessibilityIdentifier("stagedTitle")
                     HStack(spacing: Space.xs) {
                         Text("in").foregroundStyle(Theme.text)
-                        LinkText(text: item.kind.categoryName, size: 12) { save(item); library.stagingKind = item.kind; library.popDetail() }
+                        LinkText(text: item.kind.categoryName, size: 12) { if save(item) != nil { library.stagingKind = item.kind; library.popDetail() } }
                         Text("· from \(item.source) · staged " + Date(timeIntervalSince1970: Double(item.addedAt) / 1000).formatted(date: .abbreviated, time: .shortened))
                             .foregroundStyle(Theme.muted)
                     }
@@ -378,7 +377,7 @@ struct StagedDetailView: View {
             SectionBlock("Tags") {
                 TagFields(general: $userTags, meta: $metaTags) { save(item) }
             }
-            PostNotes(kind: item.kind, text: $textExact, verbatim: $textVerbatim, context: $context) { save(item) }
+            PostNotes(kind: item.kind, text: $textExact, verbatim: $textVerbatim, context: $context) { save(item) != nil }
             if !wide {
                 if item.compatibility == .uncommon { StagedFormatChoice(item: item) }
                 duplicates(item)
@@ -430,7 +429,7 @@ struct StagedDetailView: View {
 
     private func actions(_ item: StagedItem) -> some View {
         VStack(alignment: .leading, spacing: Space.m) {
-            Button { library.commitAndAdvance(save(item)) } label: {
+            Button { if let saved = save(item) { library.commitAndAdvance(saved) } } label: {
                 HStack(spacing: Space.s) {
                     Image(systemName: "checkmark").font(.system(size: 16, weight: .semibold))
                     Text(item.willConvert && library.canConvert ? "Convert & commit" : "Commit").zfont(12, .bold)
@@ -446,22 +445,22 @@ struct StagedDetailView: View {
                 if item.kind == .tweet, !library.tweetModel(staged: item, withQuote: false).media.isEmpty {
                     let asMedia = library.tweetModel(staged: item, withQuote: false).mediaOnly
                     actionLink(asMedia ? "Show as tweet" : "Show as media only", asMedia ? "text.bubble" : "photo.on.rectangle") {
-                        library.toggleTweetDisplay(staged: save(item))
+                        if let saved = save(item) { library.toggleTweetDisplay(staged: saved) }
                     }
                 }
                 if item.payload.composite != nil {
-                    actionLink("Edit layout…", "rectangle.split.2x1", id: "stagedEditLayout") { library.compositeEditor = .staged(save(item).id) }
+                    actionLink("Edit layout…", "rectangle.split.2x1", id: "stagedEditLayout") { if save(item) != nil { library.compositeEditor = .staged(item.id) } }
                     actionLink("Split into \(library.staging?.parts(item).count ?? 2) pictures", "square.split.2x1", id: "stagedSplit") {
-                        library.splitStaged(save(item))
+                        if let saved = save(item) { library.splitStaged(saved) }
                     }
                 } else if Library.combinable(item) {
                     actionLink("Combine with other pictures…", "rectangle.split.2x1", id: "stagedCombineWith") {
-                        save(item); library.startCombining(with: item)
+                        if let saved = save(item) { library.startCombining(with: saved) }
                     }
                 }
                 if MediaEditor.canCrop(item.kind) || MediaEditor.canTrim(item.kind) {
                     actionLink(Self.editTitle(item.kind, edited: item.edit != nil), Self.editSymbol(item.kind), id: "stagedEdit") {
-                        library.editTarget = .staged(save(item).id)
+                        if save(item) != nil { library.editTarget = .staged(item.id) }
                     }
                 }
                 actionLink("Discard", "trash", danger: true, id: "stagedDiscard") { library.discardAndAdvance(item) }
@@ -484,7 +483,7 @@ struct StagedDetailView: View {
     /// Keyboard review: invisible buttons carrying the shortcuts.
     private func shortcuts(_ item: StagedItem) -> some View {
         ZStack {
-            Button("") { library.commitAndAdvance(save(item)) }.keyboardShortcut(.return, modifiers: .command)
+            Button("") { if let saved = save(item) { library.commitAndAdvance(saved) } }.keyboardShortcut(.return, modifiers: .command)
             Button("") { library.discardAndAdvance(item) }.keyboardShortcut(.delete, modifiers: .command)
             Button("") { go(item, -1) }.keyboardShortcut(.leftArrow, modifiers: .command)
             Button("") { go(item, 1) }.keyboardShortcut(.rightArrow, modifiers: .command)

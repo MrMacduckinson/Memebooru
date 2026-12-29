@@ -9,32 +9,31 @@ struct ThumbCell: View {
     let meme: Meme
     let size: CGSize
     var hover = false
-    @State private var image: PlatformImage?
-
-    private var fileURL: URL? { library.primaryAsset(of: meme.id).flatMap { library.fileURL($0) } }
 
     var body: some View {
         content
             .frame(width: size.width, height: size.height)
             .clipped()
             .thumbShadow(hover: hover)
-            .task(id: meme.id) {
-                if meme.kind == .image || meme.kind == .video, image == nil { image = await library.loadThumbnail(meme) }
-            }
     }
 
     @ViewBuilder private var content: some View {
         switch meme.kind {
-        case .image:
-            if let img = image ?? library.thumbnail(for: meme) { Image(platform: img).resizable().scaledToFill() } else { Theme.surfaceSunk }
-        case .gif:
-            if let url = fileURL { AnimatedGif(url: url) } else { Theme.surfaceSunk }
-        case .video:
+        case .image, .video:
             if let a = library.primaryAsset(of: meme.id) {
-                HoverVideo(url: library.playableURL(for: a), poster: image ?? library.thumbnail(for: meme))
-                    .background(Theme.surfaceSunk)
-                    .onHover { if $0 { library.requestPreview(a) } }   // uncommon video: make its preview on first hover
+                LoadedImage(key: "thumb:" + a.sha256, load: { await $0.loadThumbnail(meme) }) { _ in
+                    Theme.surfaceSunk
+                }
+                .overlay {
+                    if meme.kind == .video {
+                        HoverVideo(url: library.playableURL(for: a))
+                            .onHover { if $0 { library.requestPreview(a) } }
+                    }
+                }
             } else { Theme.surfaceSunk }
+        case .gif:
+            if let a = library.primaryAsset(of: meme.id), let url = library.fileURL(a) { AnimatedGif(url: url) }
+            else { Theme.surfaceSunk }
         case .audio:
             LitCard(label: "AUDIO") {
                 VStack(spacing: Space.s) {

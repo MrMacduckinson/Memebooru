@@ -91,7 +91,6 @@ public final class FFmpegTranscoder: MediaTranscoder, @unchecked Sendable {
 
     public func edit(_ src: URL, crop: PixelRect?, trim: TimeRange?, to format: MediaFormat, dest: URL) throws {
         let p = (try? probe(src)) ?? MediaProbe()
-        try? FileManager.default.removeItem(at: dest)
         var args = ["-v", "error", "-y"]
         // Seeking before the input while re-encoding is frame-exact and doesn't decode the skipped part.
         if let trim, trim.startMs > 0 { args += ["-ss", String(format: "%.3f", Double(trim.startMs) / 1000)] }
@@ -119,10 +118,7 @@ public final class FFmpegTranscoder: MediaTranscoder, @unchecked Sendable {
         default:
             throw TranscodeError("can't crop or trim into \(format.label)")
         }
-        try runFFmpeg(args + [dest.path])
-        guard (try? dest.resourceValues(forKeys: [.fileSizeKey]).fileSize).flatMap({ $0 }) ?? 0 > 0 else {
-            throw TranscodeError("ffmpeg produced nothing for \(format.label)")
-        }
+        try writeOutput(args, to: dest, format: format)
     }
 
     public func pcm(_ url: URL, rate: Int) throws -> [Int16] {
@@ -137,7 +133,6 @@ public final class FFmpegTranscoder: MediaTranscoder, @unchecked Sendable {
 
     public func convert(_ src: URL, to format: MediaFormat, dest: URL, probe given: MediaProbe?) throws {
         let p = given ?? (try? probe(src)) ?? MediaProbe()
-        try? FileManager.default.removeItem(at: dest)
         var args = ["-v", "error", "-y"] + inputDecoder(for: src, probe: p) + ["-i", src.path]
         // Even sides for 4:2:0, and never below 2 (a 1-px side would round to 0, which scale reads as "keep 1").
         let even = "scale='max(2,trunc(iw/2)*2)':'max(2,trunc(ih/2)*2)'"
@@ -200,9 +195,15 @@ public final class FFmpegTranscoder: MediaTranscoder, @unchecked Sendable {
         case .heic:
             throw TranscodeError("HEIC is written by the system encoder, not ffmpeg")
         }
-        try runFFmpeg(args + [dest.path])
-        guard (try? dest.resourceValues(forKeys: [.fileSizeKey]).fileSize).flatMap({ $0 }) ?? 0 > 0 else {
-            throw TranscodeError("ffmpeg produced nothing for \(format.label)")
+        try writeOutput(args, to: dest, format: format)
+    }
+
+    private func writeOutput(_ args: [String], to dest: URL, format: MediaFormat) throws {
+        try MediaStore.writeAtomically(to: dest) { tmp in
+            try runFFmpeg(args + [tmp.path])
+            guard (try? tmp.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0 > 0 else {
+                throw TranscodeError("ffmpeg produced nothing for \(format.label)")
+            }
         }
     }
 
@@ -275,7 +276,7 @@ public struct ProcessFFmpegRunner: FFmpegRunner {
         let v = videos.first
         let a = streams.first { $0.codec_type == "audio" }
         let pix = v?.pix_fmt ?? ""
-        let dur = j.format?.duration.flatMap(Double.init).map { Int64($0 * 1000) }.flatMap { $0 > 0 ? $0 : nil }
+        let dur = j.format?.duration.flatMap(Double.init).flatMap { Int64(exactly: ($0 * 1000).rounded(.down)) }.flatMap { $0 > 0 ? $0 : nil }
         // HEIF/AVIF keep transparency as a second, greyscale picture (auxiliary alpha) beside the colour one.
         let auxAlpha = videos.dropFirst().contains { s in
             s.tags?["title"]?.lowercased() == "alpha"
@@ -289,11 +290,12 @@ public struct ProcessFFmpegRunner: FFmpegRunner {
         // Older files keep it as a `rotate` tag instead.
         let side: Double? = v?.side_data_list?.compactMap { $0.rotation }.first
         let tag: Double? = v?.tags?["rotate"].flatMap { Double($0) }
-        let rotation = Int((side ?? tag ?? 0).rounded())
-        let sideways = abs(rotation) % 180 == 90
+        let rotation = Int(exactly: (side ?? tag ?? 0).rounded()) ?? 0
+        let sideways = abs(rotation % 180) == 90
         // 0×0 = ffprobe recognised the container but couldn't decode the picture (SVG, animated WebP, junk).
         let (w, h) = (v?.width.flatMap { $0 > 0 ? $0 : nil }, v?.height.flatMap { $0 > 0 ? $0 : nil })
-        return MediaProbe(container: nil, video: v?.codec_name, audio: a?.codec_name,
+        let unusualH264 = v?.codec_name == "h264" && !pix.isEmpty && pix != "yuv420p" && pix != "yuvj420p"
+        return MediaProbe(container: nil, video: unusualH264 ? "h264:\(pix)" : v?.codec_name, audio: a?.codec_name,
                           width: sideways ? h : w, height: sideways ? w : h, durationMs: dur, hasAlpha: alpha)
     }
 

@@ -20,12 +20,15 @@ public final class OpApplier: @unchecked Sendable {
             try db.transaction {
                 guard try oplog.insertRemote(op) else { r.duplicate += 1; return }
                 collection.clock.observe(op.hlc)
-                if let current = try oplog.fieldClock(op.entity, op.entityID, op.field), current >= op.hlc {
-                    r.stale += 1; return
-                }
                 do {
-                    try applyOne(op)
-                    try oplog.setFieldClock(op.entity, op.entityID, op.field, op.hlc)
+                    let field = op.entity == "meme_tag" ? try collection.tags.replayName(op.field) : op.field
+                    if let current = try oplog.fieldClock(op.entity, op.entityID, field), current >= op.hlc {
+                        r.stale += 1; return
+                    }
+                    try db.transaction {
+                        try applyOne(op, field: field)
+                        try oplog.setFieldClock(op.entity, op.entityID, field, op.hlc)
+                    }
                     r.applied += 1
                 } catch {
                     r.failed += 1
@@ -35,10 +38,10 @@ public final class OpApplier: @unchecked Sendable {
         return r
     }
 
-    private func applyOne(_ op: Op) throws {
+    private func applyOne(_ op: Op, field: String) throws {
         switch op.entity {
         case "meme": try applyMeme(op)
-        case "meme_tag": try applyMemeTag(op)
+        case "meme_tag": try applyMemeTag(op, name: field)
         case "tag": try applyTag(op)
         case "asset": try applyAsset(op)
         case "relation": try applyRelation(op)
@@ -85,9 +88,9 @@ public final class OpApplier: @unchecked Sendable {
 
     // MARK: meme_tag
 
-    private func applyMemeTag(_ op: Op) throws {
+    private func applyMemeTag(_ op: Op, name: String) throws {
         try ensureMeme(op.entityID, at: op.hlc)
-        let tag = try collection.tags.resolve(op.field) ?? (try collection.tags.createSilently(op.field, kind: .normal))
+        let tag = try collection.tags.resolve(name) ?? (try collection.tags.createSilently(name, kind: .normal))
         if op.value == "add" {
             try db.run("INSERT OR IGNORE INTO meme_tag(meme_id, tag_id) VALUES (?, ?)", [op.entityID, tag.id])
         } else {
@@ -118,8 +121,9 @@ public final class OpApplier: @unchecked Sendable {
                 try db.run("DELETE FROM tag_alias WHERE name = ? AND tag_id = ?", [alias, t.id])
             }
         case "rename":
-            guard let t = try collection.tags.get(name: name), let new = op.value, try collection.tags.resolve(new) == nil else { return }
-            try db.run("UPDATE tag SET name = ? WHERE id = ?", [new, t.id])
+            guard let t = try collection.tags.get(name: name), let new = op.value else { return }
+            let normalized = try TagName.normalize(new)
+            if normalized != name { try collection.tags.renameSilently(t, to: normalized) }
         case "merge":
             guard let source = try collection.tags.get(name: name), let targetName = op.value else { return }
             let target = try collection.tags.resolve(targetName) ?? (try collection.tags.createSilently(targetName, kind: source.kind))

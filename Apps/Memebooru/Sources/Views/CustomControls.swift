@@ -1,5 +1,6 @@
 import SwiftUI
 import AVKit
+import Combine
 
 // MARK: - Spinner (replaces the native ProgressView)
 
@@ -65,11 +66,11 @@ struct EmptyState: View {
 
 // MARK: - Media player with fully custom controls (no native transport UI)
 
-/// AVKit renders the frames (via `AVPlayerView` with its controls turned OFF, or a bare audio surface),
-/// and we draw our own play button + scrubber + timecodes on top — so nothing looks like a macOS control.
+/// A paused video loads its own first frame, even when opened without a neighbor prefetch.
 struct MediaPlayer: View {
+    @Environment(Library.self) private var library
     let url: URL
-    var firstFrame: CGImage?
+    var frameKey: String?
     var isAudio = false
     /// Start playing on appear (tweet videos, as on x.com).
     var autoplay = false
@@ -77,6 +78,8 @@ struct MediaPlayer: View {
     var startMuted = false
 
     @State private var player = AVPlayer()
+    @State private var poster: CGImage?
+    @State private var failed = false
     @State private var playing = false
     @State private var cur: Double = 0
     @State private var dur: Double = 0
@@ -86,7 +89,10 @@ struct MediaPlayer: View {
 
     var body: some View {
         Group {
-            if isAudio {
+            if failed {
+                Label(isAudio ? "Cannot play audio" : "Cannot play video", systemImage: "exclamationmark.triangle")
+                    .zfont(12).foregroundStyle(Theme.text)
+            } else if isAudio {
                 HStack(spacing: Space.m) {
                     Image(systemName: "waveform").font(.system(size: 18)).foregroundStyle(Theme.link).frame(width: 24)
                     transport
@@ -99,7 +105,7 @@ struct MediaPlayer: View {
                 ZStack(alignment: .bottom) {
                     BarePlayerView(player: player)
                         .background {
-                            if let firstFrame {
+                            if let firstFrame = poster ?? frameKey.flatMap(library.loader.firstFrame) {
                                 Image(decorative: firstFrame, scale: 1).resizable().scaledToFit()
                             }
                         }
@@ -110,7 +116,7 @@ struct MediaPlayer: View {
             }
         }
         .onAppear {
-            guard FileManager.default.fileExists(atPath: url.path) else { return }
+            guard FileManager.default.fileExists(atPath: url.path) else { failed = true; return }
             // Back on screen (a list scrolled it away and back): carry on where it was, don't restart.
             if (player.currentItem?.asset as? AVURLAsset)?.url == url {
                 if playing { player.play() }
@@ -121,22 +127,36 @@ struct MediaPlayer: View {
             muted = startMuted
             player.isMuted = muted
             if autoplay { player.play(); playing = true }
-            // Show the real length before the first play (the item reports it only once loaded).
-            Task { if let d = try? await AVURLAsset(url: url).load(.duration), d.seconds.isFinite { dur = d.seconds } }
             observe()
+        }
+        .task(id: frameKey) {
+            guard let frameKey, poster == nil, !failed else { return }
+            let frame = await library.loader.prepareFirstFrame(url, sha: frameKey)
+            if !Task.isCancelled { poster = frame }
+        }
+        .onReceive(player.publisher(for: \.currentItem).compactMap { $0?.publisher(for: \.status) }
+            .switchToLatest().receive(on: DispatchQueue.main)) { status in
+            if status == .failed, !failed { failed = true; player.pause() }
+            if status == .readyToPlay, let d = player.currentItem?.duration.seconds, d.isFinite, d != dur { dur = d }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .AVPlayerItemDidPlayToEndTime)) { notification in
+            guard let item = notification.object as? AVPlayerItem, item === player.currentItem else { return }
+            playing = false
+            cur = dur
         }
         .onDisappear {
             player.pause()
+            scrubbing = false
             if let o = observer { player.removeTimeObserver(o); observer = nil }
         }
     }
 
     private func observe() {
         observer = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.25, preferredTimescale: 600), queue: .main) { t in
-            // Whole seconds only reach the labels; the scrubber moves in steps too small to redraw the page.
-            if !scrubbing, abs(t.seconds - cur) >= 0.2 { cur = t.seconds }
-            if let d = player.currentItem?.duration.seconds, d.isFinite, d != dur { dur = d }
-            if let d = player.currentItem?.duration.seconds, d.isFinite, t.seconds >= d - 0.05, playing { playing = false }
+            MainActor.assumeIsolated {
+                if !scrubbing, t.seconds.isFinite, abs(t.seconds - cur) >= 0.2 { cur = t.seconds }
+                if let d = player.currentItem?.duration.seconds, d.isFinite, d != dur { dur = d }
+            }
         }
     }
 
@@ -145,6 +165,7 @@ struct MediaPlayer: View {
             Button { toggle() } label: {
                 Image(systemName: playing ? "pause.fill" : "play.fill").font(.system(size: 14)).foregroundStyle(ink).frame(width: 18)
             }.buttonStyle(.plain).linkPointer()
+                .accessibilityLabel(playing ? "Pause" : "Play")
             Text(fmt(cur)).zfont(11).monospacedDigit().foregroundStyle(inkMuted).fixedSize()
             scrubber
             Text(fmt(dur)).zfont(11).monospacedDigit().foregroundStyle(inkMuted).fixedSize()
@@ -173,6 +194,7 @@ struct MediaPlayer: View {
             .frame(maxHeight: .infinity, alignment: .center)
             .contentShape(Rectangle())
             .gesture(DragGesture(minimumDistance: 0).onChanged { v in
+                guard g.size.width > 0 else { return }
                 scrubbing = true
                 let f = max(0, min(1, v.location.x / g.size.width))
                 cur = f * dur
@@ -192,7 +214,8 @@ struct MediaPlayer: View {
         playing.toggle()
     }
     private func fmt(_ s: Double) -> String {
-        let t = max(0, Int(s.rounded())); return String(format: "%d:%02d", t / 60, t % 60)
+        let t = max(0, Int(exactly: s.rounded()) ?? 0)
+        return String(format: "%lld:%02lld", t / 60, t % 60)
     }
 }
 

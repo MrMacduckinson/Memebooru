@@ -105,6 +105,50 @@ final class AppFixture {
 
 @MainActor
 @Suite(.serialized) struct StagingReviewTests {
+    @Test func failedSavesAreReportedToTheEditor() throws {
+        let f = try AppFixture(); defer { f.tearDown() }
+        var draft = try f.text("before")
+        let m = Meme(kind: .text)
+        try f.collection.memes.insert(m)
+        var edited = m
+        edited.context = "after"
+        draft.context = "after"
+        try f.collection.db.exec("""
+            CREATE TEMP TRIGGER reject_update BEFORE UPDATE ON meme
+            BEGIN SELECT RAISE(ABORT, 'reject edit'); END
+            """)
+        #expect(!f.library.update(edited))
+        #expect(f.library.meme(m.id)?.context == nil)
+        #expect(f.library.updateStaged(draft))
+        #expect(try f.staging.get(draft.id)?.context == "after")
+        try f.staging.discard(draft.id)
+        #expect(!f.library.updateStaged(draft))
+    }
+
+    @Test func invalidEditLeavesNoPartialTags() throws {
+        let f = try AppFixture(); defer { f.tearDown() }
+        let m = Meme(kind: .text)
+        try f.collection.memes.insert(m, tags: ["old"])
+        #expect(!f.library.setTags(m.id, normal: "new -bad", meta: ""))
+        #expect(try f.collection.tags.resolve("new") == nil)
+        #expect(f.library.tags(of: m.id).map(\.name) == ["old"])
+        #expect(f.library.setTags(m.id, normal: "new", meta: "year"))
+        #expect(try f.collection.tags.resolve("year")?.kind == .meta)
+        #expect(Set(f.library.tags(of: m.id).map(\.name)) == ["new", "year"])
+    }
+
+    @Test func changingCollectionsClosesThePreviousDetail() throws {
+        let f = try AppFixture(); defer { f.tearDown() }
+        f.library.selection = MemeID()
+        f.library.detailStack = [MemeID()]
+        f.library.openStaged = "old"
+        f.library.stagingSelecting = true
+        f.library.stagingSelection = ["old"]
+        f.library.open(f.dir.deletingLastPathComponent().appendingPathComponent("Second.memebooru"), remember: false)
+        #expect(f.library.selection == nil && f.library.detailStack.isEmpty)
+        #expect(f.library.openStaged == nil && f.library.stagingSelection.isEmpty)
+    }
+
     @Test func filterByKindAndWords() throws {
         let f = try AppFixture(); defer { f.tearDown() }
         try f.text("Привет, мир")

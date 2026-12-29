@@ -91,8 +91,7 @@ extension Library {
         guard var meme = meme(id), case .tweet(var p) = meme.payload else { return }
         p.display = tweetModel(meme, withQuote: false).mediaOnly ? .card : .media
         meme.payload = .tweet(p)
-        update(meme)
-        threadVersion += 1
+        if update(meme) { threadVersion += 1 }
     }
 
     func toggleTweetDisplay(staged item: StagedItem) {

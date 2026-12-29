@@ -196,7 +196,7 @@ import Testing
         let t = try TempCollection()
         let item = try t.collection.staging.add(file: try t.file("a.jpg", "x"), source: "test")
         try t.collection.staging.discard(item.id)
-        try t.collection.staging.update(item)
+        #expect(try !t.collection.staging.update(item))
         #expect(try t.collection.staging.get(item.id) == nil)
     }
 
@@ -314,6 +314,19 @@ import Testing
         #expect(try c.undo.lastUndoable() == nil)
     }
 
+    @Test func failedDiscardDoesNotMoveTheOnlyCopy() throws {
+        let t = try TempCollection(), c = t.collection
+        let a = try c.staging.add(text: "original", source: "test")
+        try c.db.exec("""
+            CREATE TEMP TRIGGER reject_removed BEFORE INSERT ON undo_entry
+            BEGIN SELECT RAISE(ABORT, 'reject removal'); END
+            """)
+        #expect(throws: (any Error).self) { try c.discardStaged([a]) }
+        #expect(try c.staging.get(a.id) == a)
+        #expect(try MediaStore.sha256(of: c.staging.fileURL(a)) == a.sha256)
+        #expect(try c.undo.lastUndoable() == nil)
+    }
+
     @Test func pruneTrashByAge() throws {
         let t = try TempCollection()
         let c = t.collection
@@ -338,13 +351,9 @@ import Testing
         #expect(FileManager.default.fileExists(atPath: c.staging.fileURL(b).path))
         #expect(try c.staging.commit(b.id).kind == .image)
 
-        // Debatable (reported): undoing a discard whose trash was pruned brings the row back without
-        // its file. It must at least fail cleanly on commit and be discardable.
-        _ = try c.undoLast()
-        if try c.staging.get(a.id) != nil {
-            #expect(throws: (any Error).self) { try c.staging.commit(a.id) }
-            try c.staging.discard(a.id)
-        }
+        // A pruned file must never come back as an unopenable draft.
+        #expect(throws: CollectionError.self) { try c.undoLast() }
+        #expect(try c.staging.get(a.id) == nil)
         #expect(try c.staging.count() == 0)
     }
 

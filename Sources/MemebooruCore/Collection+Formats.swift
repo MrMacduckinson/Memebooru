@@ -40,8 +40,21 @@ extension Collection {
                 try memes.putAsset(o)
             }
         }
-        try? analyzer.ensureThumbnail(for: stored.url, sha256: stored.sha256, kind: meme.kind, in: media)
+        _ = try? analyzer.ensureThumbnail(for: stored.url, sha256: stored.sha256, kind: meme.kind, in: media)
         return primary
+    }
+
+    private func checkDestination(_ out: URL) throws {
+        let dir = out.deletingLastPathComponent().resolvingSymlinksInPath()
+        guard !dir.pathComponents.starts(with: mediaURL.resolvingSymlinksInPath().pathComponents) else {
+            throw CollectionError("choose a destination outside the media store")
+        }
+    }
+
+    public func exportFile(_ asset: Asset, to out: URL) throws {
+        let source = media.url(sha256: asset.sha256, ext: asset.ext)
+        try checkDestination(out)
+        try MediaStore.writeAtomically(to: out) { try FileManager.default.copyItem(at: source, to: $0) }
     }
 
     /// Writes the meme to `dest` (a file, or a folder to name it in). Conversions are made for the export
@@ -59,7 +72,7 @@ extension Collection {
             }
             let base = name.map { ($0 as NSString).deletingPathExtension }.flatMap { $0.isEmpty ? nil : $0 }
                 ?? meme.textExact.map { String($0.prefix(40)) } ?? id.rawValue
-            return dest.appendingPathComponent(MediaStore.fileName(base.replacingOccurrences(of: "/", with: "_"), ext: ext))
+            return dest.appendingPathComponent(MediaStore.fileName(base, ext: ext))
         }
 
         switch choice {
@@ -68,8 +81,7 @@ extension Collection {
                 throw CollectionError(choice == .original ? "no original kept for this meme" : "this meme has no file")
             }
             let out = target(ext: a.ext, name: a.originalName)
-            try? FileManager.default.removeItem(at: out)
-            try FileManager.default.copyItem(at: file(a), to: out)
+            try exportFile(a, to: out)
             return out
         case .format(let format):
             // A cropped / trimmed meme exports what it shows; otherwise the best-quality file is the start.
@@ -78,11 +90,11 @@ extension Collection {
             let out = target(ext: format.ext, name: primary?.originalName ?? source.originalName)
             // One of the stored files already is that format → a plain copy, no re-encode.
             if let same = (edited ? [primary] : [primary, original]).compactMap({ $0 }).first(where: { format.matches(ext: $0.ext, codecs: $0.codecs) }) {
-                try? FileManager.default.removeItem(at: out)
-                try FileManager.default.copyItem(at: file(same), to: out)
+                try exportFile(same, to: out)
                 return out
             }
             guard let analyzer else { throw CollectionError("converting needs the media tools") }
+            try checkDestination(out)
             try analyzer.converter.convert(file(source), kind: meme.kind, to: format, dest: out)
             return out
         }

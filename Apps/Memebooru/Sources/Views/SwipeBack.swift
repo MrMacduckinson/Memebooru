@@ -22,7 +22,7 @@ struct SwipeTracker: NSViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator() }
     static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) { coordinator.remove() }
 
-    final class Coordinator {
+    @MainActor final class Coordinator {
         private var owner: SwipeTracker?
         private var monitor: Any?
         private var tracking = false
@@ -31,7 +31,8 @@ struct SwipeTracker: NSViewRepresentable {
         func install() {
             guard monitor == nil else { return }
             monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
-                self?.handle(event) ?? event
+                guard let self else { return event }
+                return self.handle(event)
             }
         }
         func remove() {

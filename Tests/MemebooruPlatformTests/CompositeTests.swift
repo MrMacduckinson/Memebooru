@@ -82,6 +82,33 @@ private func near(_ a: (Int, Int, Int), _ b: (Int, Int, Int)) -> Bool { abs(a.0 
         #expect(made.ext == "jpg" && made.width == 200 && made.height == 400)
     }
 
+    @Test func rollbackPreservesSourcesAndTheCombinedPicture() throws {
+        let t = try Temp()
+        let a = try t.stage("a.png", 60, 60, rgb: (180, 0, 0))
+        let b = try t.stage("b.png", 60, 60, rgb: (0, 0, 180))
+        let db = t.collection.db
+        try db.exec("""
+            CREATE TEMP TRIGGER reject_batch BEFORE UPDATE ON undo_batch
+            BEGIN SELECT RAISE(ABORT, 'reject batch'); END
+            """)
+        #expect(throws: (any Error).self) { try t.staging.combine([a.id, b.id]) }
+        #expect(try Set(t.staging.list().map(\.id)) == [a.id, b.id])
+        #expect(try t.collection.undo.lastUndoable() == nil)
+        for part in [a, b] { #expect(try MediaStore.sha256(of: t.staging.fileURL(part)) == part.sha256) }
+        try db.exec("DROP TRIGGER reject_batch")
+        let combined = try t.staging.combine([a.id, b.id])
+        try db.exec("""
+            CREATE TEMP TRIGGER reject_restore BEFORE INSERT ON staged
+            BEGIN SELECT RAISE(ABORT, 'reject restore'); END
+            """)
+        #expect(throws: (any Error).self) { try t.collection.undoLast() }
+        #expect(try t.staging.list() == [combined])
+        #expect(try MediaStore.sha256(of: t.staging.fileURL(combined)) == combined.sha256)
+        try db.exec("DROP TRIGGER reject_restore")
+        _ = try t.collection.undoLast()
+        #expect(try Set(t.staging.list().map(\.id)) == [a.id, b.id])
+    }
+
     @Test func combineMergesTagsAndTextAndUndoSplitsAgain() throws {
         let t = try Temp()
         let a = try t.stage("part one.jpg", 400, 800, rgb: (200, 0, 0), tags: ["cat", "funny"], text: "first")
@@ -113,6 +140,11 @@ private func near(_ a: (Int, Int, Int), _ b: (Int, Int, Int)) -> Bool { abs(a.0 
         let b2 = try platform.images.decode(t.staging.fileURL(saved), maxSide: 0)
         #expect(near(colour(b2, at: PixelRect(x: 0, y: 0, width: 200, height: 200)), (0, 0, 200)))
         #expect(throws: (any Error).self) { try t.staging.recombine(c.id, layout: CompositeLayout(.row), order: [0, 0]) }
+        let before = try t.staging.parts(saved).map { try MediaStore.sha256(of: $0) }
+        try t.collection.db.exec("CREATE TRIGGER reject_layout BEFORE UPDATE ON staged BEGIN SELECT RAISE(ABORT, 'test'); END")
+        #expect(throws: (any Error).self) { try t.staging.recombine(c.id, layout: CompositeLayout(.row), order: [1, 0]) }
+        #expect(try t.staging.parts(saved).map { try MediaStore.sha256(of: $0) } == before)
+        #expect(try MediaStore.sha256(of: t.staging.fileURL(saved)) == saved.sha256)
     }
 
     @Test func splitGivesTheSeparatePicturesBack() throws {

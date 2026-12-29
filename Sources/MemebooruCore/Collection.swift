@@ -185,11 +185,12 @@ public final class Collection: @unchecked Sendable {
     @discardableResult
     public func discardStaged(_ items: [StagedItem]) throws -> String {
         guard !items.isEmpty else { return "Nothing to discard" }
-        let batch = try undo.begin(kind: "discard", summary: "Discard \(items.count) staged")
-        do { for item in items { try staging.discardToTrash(item, batch: batch) } }
-        catch { try? undo.finish(batch); throw error }
         let summary = "Discarded \(items.count) item\(items.count == 1 ? "" : "s")"
-        try undo.finish(batch, summary: summary)
+        try staging.fileTransaction { files in
+            let batch = try undo.begin(kind: "discard", summary: summary)
+            for item in items { try staging.discardToTrash(item.id, batch: batch, files: &files) }
+            try undo.finish(batch)
+        }
         return summary
     }
 
@@ -197,11 +198,15 @@ public final class Collection: @unchecked Sendable {
     @discardableResult
     public func deleteMemes(_ ids: [MemeID], label: String? = nil) throws -> String {
         guard !ids.isEmpty else { return "Nothing to delete" }
-        let batch = try undo.begin(kind: "delete", summary: "Delete \(ids.count)")
-        do { for id in ids { try memes.delete(id); try undo.record(batch, op: "delete_meme", data: id.rawValue) } }
-        catch { try? undo.finish(batch); throw error }
         let summary = label ?? "Deleted \(ids.count) meme\(ids.count == 1 ? "" : "s")"
-        try undo.finish(batch, summary: summary)
+        try db.transaction {
+            let batch = try undo.begin(kind: "delete", summary: summary)
+            for id in ids {
+                try memes.delete(id)
+                try undo.record(batch, op: "delete_meme", data: id.rawValue)
+            }
+            try undo.finish(batch)
+        }
         return summary
     }
 

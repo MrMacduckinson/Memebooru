@@ -97,10 +97,11 @@ private final class Counter: @unchecked Sendable {
         #expect(images == n)
     }
 
-    @Test func pausedVideoUsesFrameZeroAndNeverAnotherFilesPoster() async throws {
+    @Test(arguments: [0, 6, 250])
+    func pausedVideoUsesFirstVisibleFrameAndNeverAnotherFilesPoster(delayMs: Int) async throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).mp4")
         defer { try? FileManager.default.removeItem(at: url) }
-        try await Self.writeTestVideo(to: url)
+        try await Self.writeTestVideo(to: url, delayMs: delayMs)
         let loader = MediaLoader()
         await loader.prepareFirstFrame(url, sha: "clip")
         let frame = try #require(loader.firstFrame("clip"))
@@ -114,8 +115,38 @@ private final class Counter: @unchecked Sendable {
         #expect(loader.firstFrame("clip") == nil)
     }
 
+    #if os(macOS)
+    @MainActor @Test func openingPausedVideoLoadsItsOwnFrameWithoutPrefetch() async throws {
+        let f = try AppFixture(); defer { f.tearDown() }
+        let url = f.dir.appendingPathComponent("cold.mp4")
+        try await Self.writeTestVideo(to: url, delayMs: 6)
+        let window = NSWindow(contentRect: NSRect(x: -3000, y: 0, width: 320, height: 240),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        defer { window.orderOut(nil); window.contentView = nil }
+        window.contentView = NSHostingView(rootView: MediaPlayer(url: url, frameKey: "cold").environment(f.library))
+        window.orderBack(nil)
+        try await f.eventually("the viewer to fetch its own poster") { f.library.loader.firstFrame("cold") != nil }
+    }
+    #endif
+
+    @MainActor @Test func missingPreviewCanBeRetried() async throws {
+        let f = try AppFixture(); defer { f.tearDown() }
+        guard f.library.canConvert else { return }
+        let asset = Asset(memeID: MemeID(), role: .primary, sha256: String(repeating: "a", count: 64),
+                          ext: "webm", mime: "video/webm", bytes: 1)
+        let preview = try #require(f.library.previewURL(asset))
+        f.library.requestPreview(asset)
+        try await f.eventually("failed preview") { f.library.failedPreviews.contains(preview) }
+        let source = try #require(f.library.fileURL(asset))
+        try FileManager.default.createDirectory(at: source.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try await Self.writeTestVideo(to: source)
+        f.library.requestPreview(asset)
+        #expect(!f.library.failedPreviews.contains(preview))
+        try await f.eventually("retry") { f.library.playableURL(for: asset) == preview }
+    }
+
     /// A 2-second 320×240 H.264 MP4 (20 frames of changing grey).
-    nonisolated private static func writeTestVideo(to url: URL) async throws {
+    nonisolated private static func writeTestVideo(to url: URL, delayMs: Int = 0) async throws {
         let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
         let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
             AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: 320, AVVideoHeightKey: 240])
@@ -133,7 +164,7 @@ private final class Counter: @unchecked Sendable {
             CVPixelBufferLockBaseAddress(b, [])
             memset(CVPixelBufferGetBaseAddress(b), Int32(i * 12), CVPixelBufferGetDataSize(b))
             CVPixelBufferUnlockBaseAddress(b, [])
-            #expect(adaptor.append(b, withPresentationTime: CMTime(value: CMTimeValue(i), timescale: 10)))
+            #expect(adaptor.append(b, withPresentationTime: CMTime(value: CMTimeValue(i * 100 + delayMs), timescale: 1000)))
         }
         input.markAsFinished()
         await writer.finishWriting()

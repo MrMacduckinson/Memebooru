@@ -119,12 +119,32 @@ private func sync(_ a: Collection, _ b: Collection, code: String = "1") async th
         try b.collection.memes.addTag(m2.id, "kot")               // offline, old name
         try exchange(a.collection, b.collection)
         #expect(try b.collection.memes.tags(of: m1.id).map(\.name) == ["cat"])
-        // Known divergence (reported, not fixed: needs tag identity in ops): A has no tag "kot" any more,
-        // so B's late "kot" op re-creates it there, while B renamed the tag m2 points at to "cat".
-        let va = try visible(a.collection), vb = try visible(b.collection)
-        withKnownIssue("rename vs concurrent use of the old name diverges") {
-            #expect(va == vb)
+        for c in [a.collection, b.collection] {
+            #expect(try c.tags.resolve("kot") == nil)
+            #expect(try c.memes.tags(of: m2.id).map(\.name) == ["cat"])
         }
+        #expect(try visible(a.collection) == visible(b.collection))
+    }
+
+    @Test func lateRemoveFollowsRenamesAndPromotedAlias() throws {
+        let a = try TempCollection(), b = try TempCollection(), fresh = try TempCollection()
+        let m = Meme(kind: .image)
+        try a.collection.memes.insert(m, tags: ["first"])
+        let tag = try #require(try a.collection.tags.get(name: "first"))
+        try a.collection.tags.addAlias("second", to: tag)
+        try exchange(a.collection, b.collection)
+        let promoted = try a.collection.tags.rename(tag, to: "second")
+        _ = try a.collection.tags.rename(promoted, to: "third")
+        try b.collection.memes.removeTag(m.id, "first")
+        try exchange(a.collection, b.collection)
+        try exchange(a.collection, fresh.collection)
+        for c in [a.collection, b.collection, fresh.collection] {
+            #expect(try c.tags.all().map(\.name) == ["third"])
+            #expect(try c.memes.tags(of: m.id).isEmpty)
+        }
+        try a.collection.memes.addTag(m.id, "first")
+        try exchange(a.collection, b.collection)
+        #expect(try b.collection.memes.tags(of: m.id).map(\.name) == ["first"])
     }
 
     @Test func deleteWinsOverAConcurrentTagAndUndoBringsItBackEverywhere() throws {

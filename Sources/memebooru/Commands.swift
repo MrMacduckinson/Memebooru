@@ -30,11 +30,18 @@ enum Host {
         tags.map { $0.kind == .meta ? "[\($0.name)]" : $0.name }.joined(separator: " ")
     }
     static func short(_ id: String) -> String { String(id.prefix(8)) }
-    /// The one post whose id starts with `prefix`.
-    static func findMeme(_ c: Collection, _ prefix: String) throws -> MemeID {
-        let all = try c.search.search("", limit: 1_000_000).memes.filter { $0.id.rawValue.hasPrefix(prefix.lowercased()) }
-        guard all.count == 1 else { throw ValidationError(all.isEmpty ? "no staged item or post \(prefix)" : "ambiguous id \(prefix)") }
-        return all[0].id
+    static func matchingPosts(_ c: Collection, _ prefix: String) throws -> [MemeID] {
+        guard !prefix.isEmpty else { throw ValidationError("ambiguous id") }
+        return try c.db.query("SELECT id FROM meme WHERE deleted_at IS NULL AND instr(id, ?) = 1 LIMIT 2",
+                              [prefix.lowercased()]) { MemeID($0.string(0)) }
+    }
+
+    static func findMeme(_ c: Collection, _ prefix: String) throws -> Meme {
+        let ids = try matchingPosts(c, prefix)
+        guard ids.count == 1, let m = try c.memes.get(ids[0]) else {
+            throw ValidationError(ids.isEmpty ? "no unique meme \(prefix)" : "ambiguous id \(prefix)")
+        }
+        return m
     }
 
     /// A line printer for callbacks on other threads (where task-locals are gone): writes to the
@@ -85,6 +92,7 @@ struct Stage: ParsableCommand {
                                                                   Combine.self, Relayout.self, Split.self, Edit.self])
 
     static func find(_ staging: StagingArea, _ prefix: String) throws -> StagedItem {
+        guard !prefix.isEmpty else { throw ValidationError("ambiguous id") }
         let all = try staging.list().filter { $0.id.hasPrefix(prefix.lowercased()) }
         guard all.count == 1 else { throw ValidationError(all.isEmpty ? "no staged item \(prefix)" : "ambiguous id \(prefix)") }
         return all[0]
@@ -227,6 +235,20 @@ struct Stage: ParsableCommand {
         }
     }
 
+    enum Target {
+        case draft(StagedItem)
+        case post(Meme)
+    }
+
+    static func target(_ c: Collection, _ prefix: String) throws -> Target {
+        let posts = try Host.matchingPosts(c, prefix)
+        let drafts = try c.staging.list().filter { $0.id.hasPrefix(prefix.lowercased()) }
+        guard posts.count + drafts.count <= 1 else { throw ValidationError("ambiguous id \(prefix)") }
+        if let item = drafts.first { return .draft(item) }
+        if let id = posts.first, let m = try c.memes.get(id) { return .post(m) }
+        throw ValidationError("no staged item or post \(prefix)")
+    }
+
     struct Relayout: ParsableCommand {
         static let configuration = CommandConfiguration(abstract: "Change how a combined picture is laid out (staged item or saved post).")
         @OptionGroup var collection: CollectionOption
@@ -236,17 +258,18 @@ struct Stage: ParsableCommand {
         func run() throws {
             let c = try collection.open()
             let staging = Host.staging(c)
+            guard order.allSatisfy({ $0 > 0 }) else { throw ValidationError("order starts at 1") }
             let newOrder = order.isEmpty ? nil : order.map { $0 - 1 }
-            if let item = try staging.list().first(where: { $0.id.hasPrefix(id.lowercased()) }) {
+            switch try Stage.target(c, id) {
+            case .draft(let item):
                 guard let current = item.payload.composite?.layout else { throw ValidationError("\(Host.short(item.id)) is not a combined picture") }
                 let r = try staging.recombine(item.id, layout: layout.chosen ?? current, order: newOrder)
                 print("✓ \(Host.short(r.id))  \(r.info.width ?? 0)×\(r.info.height ?? 0)")
-                return
+            case .post(let m):
+                guard let current = m.payload.composite?.layout else { throw ValidationError("\(id) is not a combined picture") }
+                let a = try c.recombine(m.id, layout: layout.chosen ?? current, order: newOrder, analyzer: MediaAnalyzer(platform: Host.platform()))
+                print("✓ \(m.id)  \(a.width ?? 0)×\(a.height ?? 0)")
             }
-            let memeID = try Host.findMeme(c, id)
-            guard let current = try c.memes.get(memeID)?.payload.composite?.layout else { throw ValidationError("\(id) is not a combined picture") }
-            let a = try c.recombine(memeID, layout: layout.chosen ?? current, order: newOrder, analyzer: MediaAnalyzer(platform: Host.platform()))
-            print("✓ \(memeID)  \(a.width ?? 0)×\(a.height ?? 0)")
         }
     }
 
@@ -287,16 +310,21 @@ extension Stage {
         }
 
         static func rect(_ s: String) throws -> PixelRect {
-            let n = s.split(separator: ",").map { Int($0.trimmingCharacters(in: .whitespaces)) }
-            guard n.count == 4, let x = n[0], let y = n[1], let w = n[2], let h = n[3], x >= 0, y >= 0, w > 0, h > 0 else {
+            let n = s.split(separator: ",", omittingEmptySubsequences: false).map { Int($0.trimmingCharacters(in: .whitespaces)) }
+            guard n.count == 4, let x = n[0], let y = n[1], let w = n[2], let h = n[3], x >= 0, y >= 0, w > 0, h > 0,
+                  x <= Int.max - w, y <= Int.max - h else {
                 throw ValidationError("--crop wants x,y,width,height (whole pixels, width and height above 0)")
             }
             return PixelRect(x: x, y: y, width: w, height: h)
         }
         static func range(_ s: String) throws -> TimeRange {
-            let p = s.split(separator: "-").map { Double($0.trimmingCharacters(in: .whitespaces)) }
-            guard p.count == 2, let a = p[0], let b = p[1], a >= 0, b > a else { throw ValidationError("--trim wants start-end in seconds, end after start") }
-            return TimeRange(startMs: Int64((a * 1000).rounded()), endMs: Int64((b * 1000).rounded()))
+            let p = s.split(separator: "-", omittingEmptySubsequences: false).map { Double($0.trimmingCharacters(in: .whitespaces)) }
+            guard p.count == 2, let a = p[0], let b = p[1], a >= 0,
+                  let start = Int64(exactly: (a * 1000).rounded()),
+                  let end = Int64(exactly: (b * 1000).rounded()), end > start else {
+                throw ValidationError("--trim wants start-end in seconds, end after start")
+            }
+            return TimeRange(startMs: start, endMs: end)
         }
 
         func run() throws {
@@ -305,14 +333,14 @@ extension Stage {
             let analyzer = MediaAnalyzer(platform: Host.platform())
             let editor = MediaEditor(analyzer: analyzer)
             // What the edit starts from: the original, kept since the first edit.
-            let item = try staging.list().first { $0.id.hasPrefix(id.lowercased()) }
-            let memeID = item == nil ? try Host.findMeme(c, id) : nil
+            let target = try Stage.target(c, id)
             let kind: MemeKind, source: URL, current: MediaEdit?
-            if let item {
+            switch target {
+            case .draft(let item):
                 kind = item.kind; source = staging.editSource(item); current = item.edit
-            } else {
-                guard let m = try c.memes.get(memeID!), let p = try c.memes.primaryAsset(of: memeID!) else { throw ValidationError("no such post") }
-                let base = try c.memes.asset(of: memeID!, role: .original) ?? p
+            case .post(let m):
+                guard let p = try c.memes.primaryAsset(of: m.id) else { throw ValidationError("no such post") }
+                let base = try c.memes.asset(of: m.id, role: .original) ?? p
                 kind = m.kind; source = c.media.url(sha256: base.sha256, ext: base.ext); current = p.edit
             }
             var edit = reset ? MediaEdit() : (current ?? MediaEdit())
@@ -328,12 +356,13 @@ extension Stage {
                 print(edit.trim.map { String(format: "quiet ends: keeping %.3f–%.3f s", Double($0.startMs) / 1000, Double($0.endMs) / 1000) } ?? "no quiet ends found")
             }
             if let trim { edit.trim = try Self.range(trim) }
-            if let item {
+            switch target {
+            case .draft(let item):
                 let r = try staging.applyEdit(item.id, edit.isEmpty ? nil : edit)
                 print("✓ \(Host.short(r.id))  \(r.info.width.map { "\($0)×\(r.info.height ?? 0)" } ?? "")\(r.info.durationMs.map { String(format: " %.3f s", Double($0) / 1000) } ?? "")\(r.edit == nil ? "  (original)" : "")")
-            } else {
-                let a = try c.applyEdit(memeID!, edit.isEmpty ? nil : edit, analyzer: analyzer)
-                print("✓ \(memeID!)  \(a.width.map { "\($0)×\(a.height ?? 0)" } ?? "")\(a.durationMs.map { String(format: " %.3f s", Double($0) / 1000) } ?? "")\(a.edit == nil ? "  (original)" : "")")
+            case .post(let m):
+                let a = try c.applyEdit(m.id, edit.isEmpty ? nil : edit, analyzer: analyzer)
+                print("✓ \(m.id)  \(a.width.map { "\($0)×\(a.height ?? 0)" } ?? "")\(a.durationMs.map { String(format: " %.3f s", Double($0) / 1000) } ?? "")\(a.edit == nil ? "  (original)" : "")")
             }
         }
     }
@@ -369,8 +398,7 @@ struct Show: ParsableCommand {
     @Argument var id: String
     func run() throws {
         let c = try collection.open()
-        let all = try c.search.search("", limit: 100_000).memes.filter { $0.id.rawValue.hasPrefix(id.lowercased()) }
-        guard all.count == 1, let m = all.first else { throw ValidationError(all.isEmpty ? "no meme \(id)" : "ambiguous id") }
+        let m = try Host.findMeme(c, id)
         let tags = try c.memes.tags(of: m.id)
         print("id:       \(m.id)\nkind:     \(m.kind) (\(m.presentation))\ncreated:  \(Date(timeIntervalSince1970: Double(m.createdAt) / 1000))")
         print("tags:     \(tags.filter { $0.kind == .normal }.map(\.name).joined(separator: " "))")
@@ -417,15 +445,16 @@ struct EditCmd: ParsableCommand {
     @Option(name: .long) var context: String?
     func run() throws {
         let c = try collection.open()
-        let all = try c.search.search("", limit: 1_000_000).memes.filter { $0.id.rawValue.hasPrefix(id.lowercased()) }
-        guard all.count == 1, var m = all.first else { throw ValidationError(all.isEmpty ? "no meme \(id)" : "ambiguous id") }
-        for t in tags { try c.memes.addTag(m.id, t, kind: meta ? .meta : .normal) }
-        for t in untag { try c.memes.removeTag(m.id, t) }
-        if text != nil || verbatim != nil || context != nil {
-            if let text { m.textExact = text }
-            if let verbatim { m.textVerbatim = verbatim }
-            if let context { m.context = context }
-            try c.memes.update(m)
+        var m = try Host.findMeme(c, id)
+        try c.db.transaction {
+            for t in tags { try c.memes.addTag(m.id, t, kind: meta ? .meta : .normal) }
+            for t in untag { try c.memes.removeTag(m.id, t) }
+            if text != nil || verbatim != nil || context != nil {
+                if let text { m.textExact = text }
+                if let verbatim { m.textVerbatim = verbatim }
+                if let context { m.context = context }
+                try c.memes.update(m)
+            }
         }
         print("\(m.id)  \(Host.fmtTags(try c.memes.tags(of: m.id)))")
     }

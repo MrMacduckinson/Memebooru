@@ -20,11 +20,10 @@ public struct MediaConverter: Sendable {
     }
 
     public func convert(_ src: URL, kind: MemeKind, to format: MediaFormat, dest: URL) throws {
-        try? FileManager.default.removeItem(at: dest)
         switch format.group {
         case .still:
             let bmp = try raster(src, maxSide: fullSide(src))
-            if let data = try platform.thumbs.encode(bmp, as: format, quality: 0.92) { try data.write(to: dest); return }
+            if let data = try platform.thumbs.encode(bmp, as: format, quality: 0.92) { try data.write(to: dest, options: .atomic); return }
             guard let t = platform.transcoder, let png = try platform.thumbs.encode(bmp, as: .png, quality: 1) else {
                 throw TranscodeError("\(format.label) needs ffmpeg")
             }

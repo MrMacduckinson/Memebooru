@@ -73,7 +73,7 @@ struct TrimBar: View {
         .gesture(DragGesture(minimumDistance: 0)
             .onChanged { v in
                 if grabbed == nil { grabbed = abs(v.startLocation.x - x0) <= abs(v.startLocation.x - x1) }
-                let ms = Int64(max(0, min(width, v.location.x)) / k)
+                guard k > 0, let ms = Int64(exactly: (max(0, min(width, v.location.x)) / k).rounded(.down)) else { return }
                 if grabbed == true { range.startMs = min(ms, range.endMs - 1) } else { range.endMs = max(ms, range.startMs + 1) }
                 onScrub(grabbed == true ? range.startMs : range.endMs)
             }
@@ -91,14 +91,14 @@ struct TimeField: View {
 
     static func format(_ ms: Int64) -> String {
         let t = max(0, ms)
-        return String(format: "%d:%02d.%03d", t / 60_000, (t / 1000) % 60, t % 1000)
+        return String(format: "%lld:%02lld.%03lld", t / 60_000, (t / 1000) % 60, t % 1000)
     }
     static func parse(_ s: String) -> Int64? {
-        let parts = s.trimmingCharacters(in: .whitespaces).split(separator: ":")
+        let parts = s.trimmingCharacters(in: .whitespaces).split(separator: ":", omittingEmptySubsequences: false)
         guard (1...2).contains(parts.count), let sec = Double(parts.last!.replacingOccurrences(of: ",", with: ".")) else { return nil }
         let min = parts.count == 2 ? Double(parts[0]) ?? -1 : 0
         guard min >= 0, sec >= 0 else { return nil }
-        return Int64(((min * 60 + sec) * 1000).rounded())
+        return Int64(exactly: ((min * 60 + sec) * 1000).rounded())
     }
 
     var body: some View {
@@ -204,7 +204,7 @@ struct TrimEditor: View {
         player.seek(to: start, toleranceBefore: .zero, toleranceAfter: .zero)
         observers.append(player.addBoundaryTimeObserver(forTimes: [NSValue(time: end)], queue: .main) { Task { @MainActor in stop() } })
         observers.append(player.addPeriodicTimeObserver(forInterval: CMTime(value: 50, timescale: 1000), queue: .main) { t in
-            Task { @MainActor in playhead = Int64(t.seconds * 1000) }
+            Task { @MainActor in playhead = Int64(exactly: (t.seconds * 1000).rounded()) }
         })
         player.play(); playing = true
     }

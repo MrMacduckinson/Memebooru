@@ -3,6 +3,12 @@ import Testing
 @testable import MemebooruCore
 
 @Suite struct HashTests {
+    @Test func tagOverlap() {
+        #expect(TagSimilarity.jaccard([], []) == 0)
+        #expect(TagSimilarity.jaccard([2, 1], [1, 2]) == 1)
+        #expect(TagSimilarity.jaccard([1, 2], [2, 3]) == 1.0 / 3)
+    }
+
     /// Deterministic synthetic image: smooth gradient + a few blobs, so hashes are non-trivial.
     private func synthetic(seed: Int, noise: Float = 0, w: Int = 200, h: Int = 150) -> GrayImage {
         var rng = UInt64(seed &* 2654435761 + 12345)

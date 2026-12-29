@@ -3,6 +3,7 @@ import Foundation
 /// What a media file actually contains: container + codecs (from ffprobe when available).
 public struct MediaProbe: Sendable, Equatable, Codable {
     public var container: String?
+    /// Non-4:2:0 or high-bit-depth H.264 includes its pixel format (e.g. h264:yuv444p).
     public var video: String?
     public var audio: String?
     public var width: Int?
@@ -80,9 +81,10 @@ public enum MediaFormat: String, CaseIterable, Sendable, Codable {
         let p = MediaProbe(codecs: codecs)
         func video(_ c: String) -> Bool { p?.video == c }
         switch self {
-        case .jpeg, .png, .heic, .tiff, .bmp, .gif, .mp3, .flac, .wav: return ext == self.ext
+        case .jpeg, .png, .heic, .tiff, .bmp, .mp3, .flac, .wav: return ext == self.ext
+        case .gif: return ext == "gif" && (p == nil || video("gif"))
         case .webp, .webpAnimated: return ext == "webp"
-        case .mp4H264: return (ext == "mp4" || ext == "m4v") && video("h264") && (p?.audio == nil || p?.audio == "aac")
+        case .mp4H264: return video("h264") && FormatPolicy.compatibility(kind: .video, ext: ext, codecs: codecs) == .popular
         case .mp4HEVC: return ext == "mp4" && video("hevc")
         case .movH264: return ext == "mov" && video("h264")
         case .webmVP9: return ext == "webm" && video("vp9")
@@ -109,7 +111,9 @@ public enum FormatPolicy {
         let p = MediaProbe(codecs: codecs)
         switch kind {
         case .image: return popularStill.contains(ext) ? .popular : .uncommon
-        case .gif: return ext == "gif" ? .popular : (ext == "mp4" && p?.video.map(popularVideoCodecs.contains) != false ? .popular : .uncommon)
+        case .gif:
+            if ext == "gif" { return MediaFormat.gif.matches(ext: ext, codecs: codecs) ? .popular : .uncommon }
+            return ext == "mp4" && p?.video.map(popularVideoCodecs.contains) != false ? .popular : .uncommon
         case .video:
             guard ext == "mp4" || ext == "m4v" else { return .uncommon }
             if let v = p?.video, !popularVideoCodecs.contains(v) { return .uncommon }
@@ -155,7 +159,7 @@ public enum FormatPolicy {
         let container = containerNames[ext] ?? ext.uppercased()
         guard let p = MediaProbe(codecs: codecs) else { return container }
         let parts = [p.video, p.audio].compactMap { $0 }.filter { $0 != ext && !($0 == "mjpeg" && ext.hasPrefix("jp")) }
-            .map { codecNames[$0] ?? $0.uppercased() }
+            .map { $0.hasPrefix("h264:") ? "H.264 (\($0.dropFirst(5)))" : codecNames[$0] ?? $0.uppercased() }
         let still = ["jpg", "jpeg", "png", "webp", "heic", "heif", "avif", "jxl", "bmp", "tif", "tiff", "svg", "gif"].contains(ext)
         return still || parts.isEmpty ? container : ([container] + parts).joined(separator: " · ")
     }

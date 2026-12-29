@@ -95,8 +95,10 @@ struct Dedup: ParsableCommand {
         func run() throws {
             let c = try collection.open()
             let scanner = DuplicateScanner(collection: c)
-            guard let cl = try scanner.clusters().first(where: { $0.members.contains { $0.rawValue.hasPrefix(id.lowercased()) } }),
-                  let keep = cl.members.first(where: { $0.rawValue.hasPrefix(id.lowercased()) }) else { throw ValidationError("no cluster contains \(id)") }
+            let keep = try Host.findMeme(c, id).id
+            guard let cl = try scanner.clusters().first(where: { $0.members.contains(keep) }) else {
+                throw ValidationError("no cluster contains \(id)")
+            }
             // What `scanner.resolve` does, with the deletions as one undo step (`memebooru undo`).
             let others = cl.members.filter { $0 != keep }
             for m in others { try c.memes.addRelation(Relation(from: keep, to: m, kind: .duplicate)) }
@@ -114,13 +116,7 @@ struct Dedup: ParsableCommand {
         @Flag(name: .long, help: "With 'duplicate': delete b, keeping a.") var deleteB = false
         func run() throws {
             let c = try collection.open()
-            let all = try c.search.search("", limit: 1_000_000).memes
-            func find(_ p: String) throws -> MemeID {
-                let m = all.filter { $0.id.rawValue.hasPrefix(p.lowercased()) }
-                guard m.count == 1 else { throw ValidationError("no unique meme for \(p)") }
-                return m[0].id
-            }
-            let (x, y) = (try find(a), try find(b))
+            let (x, y) = try (Host.findMeme(c, a).id, Host.findMeme(c, b).id)
             if verdict == "no" { try DuplicateScanner(collection: c).dismiss(x, y); print("dismissed"); return }
             guard let kind = Relation.Kind(rawValue: verdict) else { throw ValidationError("bad verdict \(verdict)") }
             try c.memes.addRelation(Relation(from: x, to: y, kind: kind))
@@ -141,22 +137,21 @@ struct Export: ParsableCommand {
 
     func run() throws {
         let c = try collection.open()
-        let m = try c.search.search("", limit: 1_000_000).memes.filter { $0.id.rawValue.hasPrefix(id.lowercased()) }
-        guard m.count == 1 else { throw ValidationError("no unique meme \(id)") }
+        let m = try Host.findMeme(c, id)
         let choice: ExportChoice
         switch format {
         case "stored": choice = .stored
         case "original": choice = .original
         default:
             guard let f = MediaFormat(rawValue: format) else { throw ValidationError("unknown format \(format)") }
-            guard FormatPolicy.exportFormats(kind: m[0].kind).contains(f) else { throw ValidationError("a \(m[0].kind.rawValue) can't be exported as \(f.label)") }
+            guard FormatPolicy.exportFormats(kind: m.kind).contains(f) else { throw ValidationError("a \(m.kind.rawValue) can't be exported as \(f.label)") }
             choice = .format(f)
         }
-        if choice == .stored, let p = try c.memes.primaryAsset(of: m[0].id), p.compatibility(kind: m[0].kind) == .uncommon {
-            let target = FormatPolicy.popularTarget(kind: m[0].kind, ext: p.ext, codecs: p.codecs)
+        if choice == .stored, let p = try c.memes.primaryAsset(of: m.id), p.compatibility(kind: m.kind) == .uncommon {
+            let target = FormatPolicy.popularTarget(kind: m.kind, ext: p.ext, codecs: p.codecs)
             print("note: stored only as \(p.formatLabel), an uncommon format\(target.map { " — try --format \($0.rawValue)" } ?? "")")
         }
-        let out = try c.export(m[0].id, as: choice, to: URL(fileURLWithPath: (dest as NSString).expandingTildeInPath),
+        let out = try c.export(m.id, as: choice, to: URL(fileURLWithPath: (dest as NSString).expandingTildeInPath),
                                analyzer: MediaAnalyzer(platform: Host.platform()))
         print(out.path)
     }
@@ -171,8 +166,7 @@ struct Convert: ParsableCommand {
     func run() throws {
         let c = try collection.open()
         let analyzer = MediaAnalyzer(platform: Host.platform())
-        let all = try c.search.search("", limit: 1_000_000).memes
-        let targets = id == "all" ? all : all.filter { $0.id.rawValue.hasPrefix(id.lowercased()) }
+        let targets = try id == "all" ? c.search.search("", limit: 1_000_000).memes : [Host.findMeme(c, id)]
         var done = 0
         for m in targets {
             guard let p = try c.memes.primaryAsset(of: m.id), p.compatibility(kind: m.kind) == .uncommon else {
@@ -183,7 +177,10 @@ struct Convert: ParsableCommand {
                 let a = try c.convertMeme(m.id, keepOriginal: keepOriginal, analyzer: analyzer)
                 print("✓ \(Host.short(m.id.rawValue))  \(p.formatLabel) → \(a.formatLabel)\(keepOriginal ? " (original kept)" : "")")
                 done += 1
-            } catch { print("✗ \(Host.short(m.id.rawValue))  \(p.formatLabel): \(error)") }
+            } catch {
+                if id != "all" { throw error }
+                print("✗ \(Host.short(m.id.rawValue))  \(p.formatLabel): \(error)")
+            }
         }
         print("converted \(done)")
     }
@@ -203,24 +200,26 @@ struct Render: ParsableCommand {
         guard analyzer.platform.text != nil else {
             throw ValidationError("no text renderer on this machine (Linux: install pango1.0-tools and fonts-noto-core)")
         }
-        let all = try c.search.search("", limit: 1_000_000).memes.filter { $0.kind == .tweet }
-        let targets = id == "all" ? all : all.filter { $0.id.rawValue.hasPrefix(id.lowercased()) }
-        if targets.isEmpty { print("no tweets match \(id)") }
+        let targets = try id == "all" ? c.search.search("", limit: 1_000_000).memes : [Host.findMeme(c, id)]
+        let tweets = targets.filter { $0.kind == .tweet }
+        if tweets.isEmpty { print("no tweets match \(id)") }
         var drawn = 0
-        for m in targets {
+        for m in tweets {
             let before = try c.memes.asset(of: m.id, role: .render)?.sha256
             do {
                 guard let a = try c.tweetRender(m, analyzer: analyzer, force: force) else { continue }
                 let fresh = a.sha256 != before
                 if fresh { drawn += 1 }
                 print("\(fresh ? "✓" : "=") \(Host.short(m.id.rawValue))  \(a.width ?? 0)×\(a.height ?? 0) \(a.ext)")
-                if let output, targets.count == 1 {
+                if let output, tweets.count == 1 {
                     let dest = URL(fileURLWithPath: output)
-                    try? FileManager.default.removeItem(at: dest)
-                    try FileManager.default.copyItem(at: c.media.url(sha256: a.sha256, ext: a.ext), to: dest)
+                    try c.exportFile(a, to: dest)
                 }
-            } catch { print("✗ \(Host.short(m.id.rawValue)): \(error)") }
+            } catch {
+                if id != "all" || output != nil { throw error }
+                print("✗ \(Host.short(m.id.rawValue)): \(error)")
+            }
         }
-        print("drawn \(drawn), up to date \(targets.count - drawn)")
+        print("drawn \(drawn), up to date \(tweets.count - drawn)")
     }
 }

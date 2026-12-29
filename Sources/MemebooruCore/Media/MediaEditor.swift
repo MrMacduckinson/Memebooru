@@ -64,6 +64,13 @@ public struct MediaEditor: Sendable {
     /// The edited file in a temporary folder (the caller moves it and removes the folder). Pictures stay
     /// lossless when they were; everything comes out in a popular format.
     public func apply(_ src: URL, kind: MemeKind, edit: MediaEdit, name: String = "edited") throws -> URL {
+        if let r = edit.crop {
+            guard Self.canCrop(kind), r.x >= 0, r.y >= 0, r.width > 0, r.height > 0,
+                  r.x <= Int.max - r.width, r.y <= Int.max - r.height else { throw CollectionError("can't crop that") }
+        }
+        if let t = edit.trim, !Self.canTrim(kind) || t.startMs < 0 || t.endMs <= t.startMs {
+            throw CollectionError("can't trim that")
+        }
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("mb-edit-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         do {

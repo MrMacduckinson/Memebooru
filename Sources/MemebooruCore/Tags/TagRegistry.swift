@@ -82,14 +82,42 @@ public final class TagRegistry: @unchecked Sendable {
     public func rename(_ tag: Tag, to raw: String) throws -> Tag {
         let name = try TagName.normalize(raw)
         return try db.transaction {
-            if let clash = try resolve(name), clash.id != tag.id {
-                throw TagError("'\(name)' already used by '\(clash.name)'")
-            }
-            try db.run("DELETE FROM tag_alias WHERE name = ?", [name])
-            try db.run("UPDATE tag SET name = ? WHERE id = ?", [name, tag.id])
+            guard let current = try get(id: tag.id), current.name == tag.name else { throw TagError("tag changed") }
+            if name == current.name { return current }
+            try renameSilently(current, to: name)
             try oplog.record(entity: "tag", id: tag.name, field: "rename", value: name)
-            return Tag(id: tag.id, name: name, kind: tag.kind, createdAt: tag.createdAt)
+            return Tag(id: current.id, name: name, kind: current.kind, createdAt: current.createdAt)
         }
+    }
+
+    func renameSilently(_ tag: Tag, to name: String) throws {
+        if let clash = try resolve(name), clash.id != tag.id {
+            throw TagError("'\(name)' already used by '\(clash.name)'")
+        }
+        try db.run("DELETE FROM tag_alias WHERE name = ?", [name])
+        try db.run("UPDATE tag SET name = ? WHERE id = ?", [name, tag.id])
+        // The link keeps its tag ID, but its last-write clock is keyed by name.
+        try db.run("""
+            INSERT INTO field_clock(entity, entity_id, field, hlc)
+            SELECT entity, entity_id, ?, hlc FROM field_clock WHERE entity = 'meme_tag' AND field = ?
+            ON CONFLICT(entity, entity_id, field) DO UPDATE SET hlc = max(hlc, excluded.hlc)
+            """, [name, tag.name])
+        try db.run("DELETE FROM field_clock WHERE entity = 'meme_tag' AND field = ?", [tag.name])
+    }
+
+    /// Remote additions/removals can still use a previous spelling. Local lookups must leave it free.
+    func replayName(_ raw: String) throws -> String {
+        var name = try TagName.normalize(raw)
+        var visited = Set<String>()
+        while visited.insert(name).inserted {
+            if let tag = try resolve(name) { return tag.name }
+            guard let clock = try oplog.fieldClock("tag", name, "rename"),
+                  let next = try db.scalarString("""
+                    SELECT value FROM oplog WHERE hlc = ? AND entity = 'tag' AND entity_id = ? AND field = 'rename'
+                    """, [clock.description, name]) else { break }
+            name = try TagName.normalize(next)
+        }
+        return name
     }
 
     public func delete(_ tag: Tag) throws {

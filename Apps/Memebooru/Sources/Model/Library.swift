@@ -51,7 +51,6 @@ final class Library {
     var query = "" { didSet { if query != oldValue { scheduleSearch() } } }
     private(set) var results: [Meme] = []
     private(set) var nextCursor: MemeCursor?
-    private(set) var isSearching = false
     private var searchTask: Task<Void, Never>?
 
     // staging / dedup
@@ -81,12 +80,12 @@ final class Library {
     var presentCombineImporter = false
     private(set) var duplicateClusters: [DuplicateCluster] = []
     private(set) var tags: [TagRowModel] = []
-    internal(set) var busy: String?          // progress label
+    var busy: String?                       // progress label
     private(set) var busyProgress = 0       // items done so far (for live count)
     private(set) var busyCancellable = false
     private var activeTask: Task<Void, Never>?
     private var wayback: WaybackWorker?
-    internal(set) var lastUndoLabel: String?
+    var lastUndoLabel: String?
     private(set) var waybackPending = 0
     /// Set while archive.org is refusing (429s): when the next try is due.
     private(set) var waybackRetryAt: Date?
@@ -103,9 +102,8 @@ final class Library {
     var threadVersion = 0
     /// Bumped whenever the staged list is reloaded (chains of staged tweets are read from it).
     private(set) var stagingVersion = 0
-    /// Videos being turned into playable previews right now (sha256s).
-    private(set) var previewsInFlight: Set<String> = []
-    private(set) var previewsReady = 0
+    private var previewsInFlight: Set<URL> = []
+    private(set) var failedPreviews: Set<URL> = []
 
     func cancelActiveImport() { activeTask?.cancel(); busy = "Stopping…" }
 
@@ -179,6 +177,14 @@ final class Library {
                 if let n = Host.current().localizedName { try? c.renameDevice(n) }
                 #endif
             }
+            stopAudioPreview()
+            selection = nil
+            detailStack = []
+            openStaged = nil
+            stagingSelecting = false
+            compositeEditor = nil
+            editTarget = nil
+            failedPreviews.removeAll()
             collection = c
             staging = StagingArea(collection: c, analyzer: analyzer)
             if remember { AppDefaults.store.set(url.path, forKey: "collectionPath") }
@@ -310,17 +316,18 @@ final class Library {
     }
 
     /// Replace tags from two text lines: the normal-tag line and the meta line.
-    func setTags(_ id: MemeID, normal: String, meta: String) {
-        guard let c = collection else { return }
+    func setTags(_ id: MemeID, normal: String, meta: String) -> Bool {
+        guard let c = collection else { return false }
         do {
-            let wantNormal = normal.split(separator: " ").map(String.init)
-            let wantMeta = meta.split(separator: " ").map(String.init)
-            let wanted = try (wantNormal.map { try c.tags.ensure($0, kind: .normal) } + wantMeta.map { try c.tags.ensure($0, kind: .meta) })
-            let wantedIDs = Set(wanted.map(\.id))
-            for t in try c.memes.tags(of: id) where !wantedIDs.contains(t.id) { try c.memes.removeTag(id, t.name) }
-            for t in wanted { try c.memes.addTag(id, t.name, kind: t.kind) }
+            let names = normal.split(whereSeparator: \.isWhitespace).map(String.init)
+            let metadata = meta.split(whereSeparator: \.isWhitespace).map(String.init)
+            try c.db.transaction {
+                for name in metadata { _ = try c.tags.ensure(name, kind: .meta) }
+                try c.memes.setTags(id, names + metadata)
+            }
             reloadTags()
-        } catch { errorMessage = "\(error)" }
+            return true
+        } catch { errorMessage = "\(error)"; return false }
     }
 
     func suggestions(for prefix: String) -> [TagSuggestion] {
@@ -349,7 +356,7 @@ final class Library {
         let p = AVPlayer(url: url); p.play()
         audioPlayer = p; audioPlayingID = id
         audioEndObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: p.currentItem, queue: .main) { [weak self] _ in
-            self?.stopAudioPreview()
+            MainActor.assumeIsolated { self?.stopAudioPreview() }
         }
     }
     func stopAudioPreview() {
@@ -419,12 +426,13 @@ final class Library {
         return a
     }
 
-    func update(_ meme: Meme) {
-        do { try collection?.memes.update(meme); refreshResult(meme.id) } catch { errorMessage = "\(error)" }
-    }
-
-    func setTags(_ id: MemeID, _ names: [String], defaultKind: TagKind = .normal) {
-        do { try collection?.memes.setTags(id, names, defaultKind: defaultKind); reloadTags() } catch { errorMessage = "\(error)" }
+    func update(_ meme: Meme) -> Bool {
+        guard let collection else { return false }
+        do {
+            try collection.memes.update(meme)
+            refreshResult(meme.id)
+            return true
+        } catch { errorMessage = "\(error)"; return false }
     }
 
     func addTag(_ id: MemeID, _ name: String, kind: TagKind) {
@@ -564,7 +572,7 @@ final class Library {
     }
 
     /// Open a post's detail view on top of the current one (or the gallery).
-    func openDetail(_ id: MemeID) { detailStack.append(id) }
+    func openDetail(_ id: MemeID) { stopAudioPreview(); detailStack.append(id) }
     /// Replace the current detail with another (prev/next navigation — doesn't grow the stack).
     func openDetailReplacing(_ id: MemeID) {
         if detailStack.isEmpty { detailStack = [id] } else { detailStack[detailStack.count - 1] = id }
@@ -652,7 +660,7 @@ final class Library {
     /// (stop any time; the next run continues), later runs only fetch what's new. One undo step.
     private func importX(_ feed: XImporter.Feed) {
         loadXSessionIfNeeded()
-        guard let c = collection, let staging, let session = xSession else { presentXLogin = true; return }
+        guard let staging, let session = xSession else { presentXLogin = true; return }
         guard activeTask == nil else { return }
         let name = feed.rawValue
         busy = "Importing x.com \(name)…"
@@ -745,8 +753,14 @@ final class Library {
         }
     }
 
-    func updateStaged(_ item: StagedItem) {
-        do { try staging?.update(item); reloadStaging() } catch { errorMessage = "\(error)" }
+    @discardableResult
+    func updateStaged(_ item: StagedItem) -> Bool {
+        guard let staging else { return false }
+        do {
+            guard try staging.update(item) else { throw CollectionError("The draft is no longer available.") }
+            reloadStaging()
+            return true
+        } catch { errorMessage = "\(error)"; return false }
     }
 
     /// A staged picture or video's thumbnail (kept in memory only; the file may never be committed).
@@ -898,10 +912,10 @@ final class Library {
     /// A URL the player can open for this video: the file itself, or its cached H.264 preview.
     /// nil while the preview doesn't exist yet — call `requestPreview` (e.g. from `.task`).
     func playableURL(for a: Asset) -> URL? {
-        _ = previewsReady   // re-evaluate views when a preview lands
         guard let file = fileURL(a) else { return nil }
         if Self.avPlayable(a) { return file }
-        guard let preview = previewURL(a), FileManager.default.fileExists(atPath: preview.path) else { return nil }
+        guard let preview = previewURL(a), !previewsInFlight.contains(preview),
+              FileManager.default.fileExists(atPath: preview.path) else { return nil }
         return preview
     }
 
@@ -913,17 +927,23 @@ final class Library {
     }
 
     private func makePreview(_ a: Asset, from file: URL, to preview: URL) {
-        guard canConvert, !previewsInFlight.contains(a.sha256) else { return }
-        previewsInFlight.insert(a.sha256)
+        guard canConvert, previewsInFlight.insert(preview).inserted else { return }
+        failedPreviews.remove(preview)
         let converter = analyzer.converter
         Task {
-            await MediaLoader.run {
-                try? FileManager.default.createDirectory(at: preview.deletingLastPathComponent(), withIntermediateDirectories: true)
-                let tmp = preview.deletingPathExtension().appendingPathExtension("part.mp4")
-                let ok = (try? converter.convert(file, kind: .video, to: .mp4H264, dest: tmp)) != nil
-                if ok { try? FileManager.default.moveItem(at: tmp, to: preview) } else { try? FileManager.default.removeItem(at: tmp) }
+            let ok = await MediaLoader.run {
+                let dir = preview.deletingLastPathComponent()
+                let tmp = dir.appendingPathComponent("\(UUID()).part.mp4")
+                defer { try? FileManager.default.removeItem(at: tmp) }
+                do {
+                    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                    try converter.convert(file, kind: .video, to: .mp4H264, dest: tmp)
+                    try FileManager.default.moveItem(at: tmp, to: preview)
+                    return true
+                } catch { return FileManager.default.fileExists(atPath: preview.path) }
             }
-            previewsInFlight.remove(a.sha256); previewsReady += 1
+            previewsInFlight.remove(preview)
+            if !ok, preview == previewURL(a) { failedPreviews.insert(preview) }
         }
     }
 

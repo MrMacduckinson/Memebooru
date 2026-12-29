@@ -64,6 +64,14 @@ private final class Box<T>: @unchecked Sendable {
         // Move of an already-stored file: the source is still consumed.
         let moved = try store.put(other, move: true)
         #expect(!moved.wasNew && !fm.fileExists(atPath: other.path))
+        #expect(try !store.put(a.url, move: true).wasNew)
+        #expect(try Data(contentsOf: a.url) == data)
+
+        let differentCase = a.url.deletingPathExtension().appendingPathExtension("PNG")
+        if fm.fileExists(atPath: differentCase.path) {
+            _ = try store.put(differentCase, move: true)
+            #expect(try Data(contentsOf: a.url) == data)
+        }
 
         // Move of a new file: renamed into place.
         let fresh = randomData(100)
@@ -141,6 +149,8 @@ private final class Box<T>: @unchecked Sendable {
     @Test func fileNamesFitNameMax() {
         #expect(MediaStore.fileName("meme", ext: "png") == "meme.png")
         #expect(MediaStore.fileName("meme", ext: "") == "meme")
+        #expect(MediaStore.fileName("../meme", ext: "png") == ".._meme.png")
+        #expect(MediaStore.fileName("a", ext: String(repeating: "x", count: 300)) == "a.bin")
         for base in [String(repeating: "n", count: 300), String(repeating: "я", count: 200), String(repeating: "👨‍👩‍👧", count: 40),
                      String(repeating: "e\u{301}", count: 150)] {
             for ext in ["jpg", "webm", ""] {
@@ -251,11 +261,10 @@ private final class Box<T>: @unchecked Sendable {
         }
         #expect(MediaFormat.tiff.matches(ext: "TIF", codecs: nil) && MediaFormat.jpeg.matches(ext: "Jpeg", codecs: nil))
         #expect(!MediaFormat.mp4H264.matches(ext: "mov", codecs: "mov/h264/aac") && MediaFormat.movH264.matches(ext: "MOV", codecs: "mov/h264/aac"))
-        // MP4 · H.264 · MP3 counts as popular (stored as is), but isn't "MP4 · H.264" to the exporter, so
-        // exporting it as MP4 · H.264 re-encodes instead of copying.
-        withKnownIssue("compatibility and MediaFormat.mp4H264 disagree about MP3 audio in MP4") {
-            #expect(MediaFormat.mp4H264.matches(ext: "mp4", codecs: "mp4/h264/mp3"))
-        }
+        #expect(MediaFormat.mp4H264.matches(ext: "mp4", codecs: "mp4/h264/mp3"))
+        #expect(!MediaFormat.mp4H264.matches(ext: "mp4", codecs: "mp4/h264/opus"))
+        #expect(!MediaFormat.mp4H264.matches(ext: "mp4", codecs: "mp4/h264:yuv444p/aac"))
+        #expect(!MediaFormat.gif.matches(ext: "gif", codecs: "gif/h264/aac"))
     }
 
     static func typical(_ f: MediaFormat) -> String? {

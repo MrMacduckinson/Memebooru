@@ -43,6 +43,14 @@ public struct MediaStore: Sendable {
         FileManager.default.fileExists(atPath: url(sha256: sha256, ext: ext).path)
     }
 
+    /// Publish only a finished file, preserving any previous export if writing fails.
+    static func writeAtomically(to out: URL, write: (URL) throws -> Void) throws {
+        let tmp = out.deletingLastPathComponent().appendingPathComponent(".\(UUID()).\(out.pathExtension)")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        try write(tmp)
+        guard rename(tmp.path, out.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+    }
+
     /// Copies (or moves) `source` into the store. Idempotent.
     public func put(_ source: URL, ext explicitExt: String? = nil, move: Bool = false) throws -> StoredFile {
         let fm = FileManager.default
@@ -51,7 +59,9 @@ public struct MediaStore: Sendable {
         let dest = url(sha256: sha, ext: ext)
         let size = (try fm.attributesOfItem(atPath: source.path)[.size] as? NSNumber)?.int64Value ?? 0
         if fm.fileExists(atPath: dest.path) {
-            if move { try? fm.removeItem(at: source) }
+            if move, source.resolvingSymlinksInPath() != dest.resolvingSymlinksInPath() {
+                try fm.removeItem(at: source)
+            }
             return StoredFile(sha256: sha, ext: ext, bytes: size, url: dest, wasNew: false)
         }
         try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -95,8 +105,9 @@ public struct MediaStore: Sendable {
 
     /// `base.ext`, `base` shortened at a character boundary so the name fits NAME_MAX (255 bytes).
     static func fileName(_ base: String, ext: String) -> String {
+        let ext = ext.utf8.count < 255 ? ext : "bin"
         let budget = 255 - (ext.isEmpty ? 0 : ext.utf8.count + 1)
-        var b = Substring(base)
+        var b = Substring(base.replacingOccurrences(of: "/", with: "_"))
         while b.utf8.count > budget { b = b.dropLast() }
         return ext.isEmpty ? String(b) : "\(b).\(ext)"
     }

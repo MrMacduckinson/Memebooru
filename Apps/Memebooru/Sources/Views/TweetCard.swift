@@ -294,7 +294,7 @@ struct TweetMediaTile: View {
                 case .gif:
                     if media.url.pathExtension.lowercased() == "gif" { AnimatedGif(url: media.url) } else { LoopingVideo(url: media.url) }
                 case .video:
-                    MediaPlayer(url: media.url, autoplay: true, startMuted: true)
+                    MediaPlayer(url: media.url, autoplay: true, startMuted: true).id(media.url)
                 case .photo:
                     EmptyView()
                 }

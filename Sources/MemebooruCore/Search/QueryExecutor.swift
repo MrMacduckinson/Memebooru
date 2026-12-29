@@ -17,6 +17,7 @@ public final class QueryExecutor: @unchecked Sendable {
     }
 
     public func search(_ q: Query, limit: Int = 60, after cursor: MemeCursor? = nil) throws -> SearchPage {
+        guard limit > 0 else { return SearchPage(memes: [], next: nil) }
         var wheres: [String] = ["m.deleted_at IS NULL"]
         var params: [SQLBindable] = []
         var ftsWords: [String] = q.phrases.map { "\"\(Self.escapeFTS($0))\"" }
@@ -74,7 +75,7 @@ public final class QueryExecutor: @unchecked Sendable {
             wheres.append("(m.created_at < ? OR (m.created_at = ? AND m.id < ?))")
             params.append(c.createdAt); params.append(c.createdAt); params.append(c.id.rawValue)
         }
-        params.append(limit + 1)
+        params.append(limit == .max ? limit : limit + 1)
         let sql = """
         SELECT m.id, m.kind, m.presentation, m.created_at, m.updated_at, m.text_exact, m.text_verbatim, m.context, m.payload, m.deleted_at
           FROM meme m WHERE \(wheres.joined(separator: " AND "))

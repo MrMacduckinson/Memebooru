@@ -69,17 +69,19 @@ struct MemeDetailView: View {
         editingTags = true
     }
 
-    private func saveFields() {
+    @discardableResult
+    private func saveFields() -> Bool {
         var m = meme
         m.textExact = textExact.isEmpty ? nil : textExact
         m.textVerbatim = textVerbatim.isEmpty ? nil : textVerbatim
         m.context = context.isEmpty ? nil : context
-        library.update(m)
+        guard library.update(m) else { return false }
         meme = library.meme(id) ?? meme
+        return true
     }
 
     private func saveTags() {
-        library.setTags(id, normal: generalLine, meta: metaLine)
+        guard library.setTags(id, normal: generalLine, meta: metaLine) else { return }
         editingTags = false
         tags = library.tags(of: id)
     }
@@ -127,7 +129,7 @@ struct MemeDetailView: View {
                 .zfont(17)
                 .lineSpacing(4)
                 .foregroundStyle(Theme.text)
-                .onSubmit(saveFields)
+                .onSubmit { saveFields() }
                 .frame(maxWidth: Theme.fieldMaxWidth, alignment: .leading)
                 .padding(.horizontal, Space.xl).padding(.vertical, Space.xl)
                 .background(Theme.paper)
@@ -479,7 +481,7 @@ struct PostNotes: View {
     @Binding var text: String
     @Binding var verbatim: String
     @Binding var context: String
-    let save: () -> Void
+    let save: () -> Bool
     @State private var editing = false
 
     var body: some View {
@@ -487,16 +489,15 @@ struct PostNotes: View {
         if editing {
             SectionBlock(title: "Text & context") {
                 GlassButton(title: "Save", prominent: true) {
-                    save()
-                    editing = false
+                    if save() { editing = false }
                 }
                 .accessibilityIdentifier("savePostNotes")
             } content: {
-                Field(title: "Text", text: $text, onCommit: save)
+                Field(title: "Text", text: $text, onCommit: { _ = save() })
                 if !isText {
-                    Field(title: "Verbatim — as written in the meme", text: $verbatim, onCommit: save)
+                    Field(title: "Verbatim — as written in the meme", text: $verbatim, onCommit: { _ = save() })
                 }
-                Field(title: "Context", text: $context, lines: 2, onCommit: save)
+                Field(title: "Context", text: $context, lines: 2, onCommit: { _ = save() })
                     .accessibilityIdentifier("postContext")
             }
         } else if text.isEmpty && (isText || verbatim.isEmpty) && context.isEmpty {
@@ -560,7 +561,7 @@ struct MediaViewer: View {
             } else { Text("Cannot load image").foregroundStyle(Theme.muted).frame(height: 200) }
         case .video:
             if let asset, let playable = library.playableURL(for: asset) {
-                MediaPlayer(url: playable, firstFrame: library.loader.firstFrame(asset.sha256)).id(playable)
+                MediaPlayer(url: playable, frameKey: asset.sha256).id(playable)
             } else if let asset {
                 PreparingPreview(meme: meme, asset: asset)
             } else { Text("Missing video file").foregroundStyle(Theme.muted) }
@@ -622,16 +623,20 @@ struct PreparingPreview: View {
     let meme: Meme
     let asset: Asset
     var body: some View {
+        let failed = library.previewURL(asset).map(library.failedPreviews.contains) ?? false
         ZStack {
             Theme.surfaceSunk
-            if !library.canConvert, let img = library.thumbnail(for: meme) { Image(platform: img).resizable().scaledToFit().opacity(0.55) }
+            if failed || !library.canConvert, let img = library.thumbnail(for: meme) { Image(platform: img).resizable().scaledToFit().opacity(0.55) }
             VStack(spacing: Space.s) {
-                if library.canConvert {
+                if failed {
+                    Text("Could not prepare this video.").zfont(12, .bold).foregroundStyle(Theme.text)
+                    Button("Retry") { library.requestPreview(asset) }
+                } else if library.canConvert {
                     MBSpinner(size: 22)
                     Text("Preparing a playable preview of \(asset.formatLabel)…").zfont(12, .bold).foregroundStyle(Theme.text)
                 } else {
                     Image(systemName: "film").font(.system(size: 22)).foregroundStyle(Theme.faint)
-                    Text("This Mac can't play \(asset.formatLabel) without the media tools.").zfont(12).foregroundStyle(Theme.text)
+                    Text("This device can't play \(asset.formatLabel) without the media tools.").zfont(12).foregroundStyle(Theme.text)
                 }
             }
             .padding(Space.m)

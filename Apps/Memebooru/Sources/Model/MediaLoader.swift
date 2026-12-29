@@ -43,16 +43,24 @@ final class MediaLoader {
 
     func firstFrame(_ sha: String) -> CGImage? { firstFrames.object(forKey: sha as NSString) }
 
-    /// The gallery samples 10% into a video. A paused player needs the frame at zero instead.
-    func prepareFirstFrame(_ url: URL, sha: String) async {
-        guard firstFrame(sha) == nil, !Task.isCancelled else { return }
+    /// Ask for the exact start first. Audio can precede the first video sample.
+    @discardableResult
+    func prepareFirstFrame(_ url: URL, sha: String) async -> CGImage? {
+        if let frame = firstFrame(sha) { return frame }
+        guard !Task.isCancelled else { return nil }
         let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
         generator.appliesPreferredTrackTransform = true
         generator.maximumSize = CGSize(width: 1280, height: 1280)
         generator.requestedTimeToleranceBefore = .zero
-        generator.requestedTimeToleranceAfter = .zero
-        guard let frame = try? await generator.image(at: .zero).image, !Task.isCancelled else { return }
-        firstFrames.setObject(frame, forKey: sha as NSString)
+        for tolerance in [CMTime.zero, .positiveInfinity] {
+            guard !Task.isCancelled else { return nil }
+            generator.requestedTimeToleranceAfter = tolerance
+            if let frame = try? await generator.image(at: .zero).image, !Task.isCancelled {
+                firstFrames.setObject(frame, forKey: sha as NSString)
+                return frame
+            }
+        }
+        return nil
     }
 
     /// The picture for `key`, made by `make` (on the media pool) if it isn't cached. Requests for the
@@ -141,7 +149,9 @@ struct LoadedImage<Placeholder: View>: View {
         }
         .task(id: key) {
             if let img = library.loader.cached(key) { loaded = (key, img); return }
-            if let img = await load(library) { loaded = (key, img) } else if !Task.isCancelled { failedKey = key }
+            let img = await load(library)
+            guard !Task.isCancelled else { return }
+            if let img { loaded = (key, img) } else { failedKey = key }
         }
     }
 }

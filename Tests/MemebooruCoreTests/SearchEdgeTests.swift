@@ -231,6 +231,9 @@ import Testing
         #expect(p.memes.isEmpty && p.next == nil)
         let z = try t.collection.search.search("", limit: 0)
         #expect(z.memes.isEmpty && z.next == nil)
+        try t.collection.memes.insert(Meme(kind: .text))
+        #expect(try t.collection.search.search("", limit: -1).memes.isEmpty)
+        #expect(try t.collection.search.search("", limit: .max).memes.count == 1)
     }
 
     @Test func stableWhenMemesAreAddedOrDeletedMidPagination() throws {

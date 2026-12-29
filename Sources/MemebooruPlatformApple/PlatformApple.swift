@@ -166,7 +166,10 @@ public struct AppleVideoProbe: VideoProbe {
 
     public func durationMs(_ url: URL) throws -> Int64 {
         let d = try duration(AVURLAsset(url: url))
-        return Int64(CMTimeGetSeconds(d) * 1000)
+        guard let ms = Int64(exactly: (CMTimeGetSeconds(d) * 1000).rounded(.down)), ms >= 0 else {
+            throw PlatformAppleError(description: "invalid media duration")
+        }
+        return ms
     }
 
     public func frame(_ url: URL, at fraction: Double, maxSide: Int) throws -> Bitmap {

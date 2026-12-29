@@ -245,17 +245,14 @@ private func commitIsAtomic(_ c: Collection, _ s: StagingArea, _ item: StagedIte
             #expect(p.ext == "mp4" && probe.video == "h264", "\(name) stored as \(probe.codecs)")
         }
 
-        // MP4 named .gif: analysed and thumbnailed through ffmpeg…
+        // MP4 named .gif must become a real GIF before sharing.
         let fake = try MT.copy(try Base.mp4(), as: "mp4-really.gif")
         let info = MT.analyzer.analyze(fake, kind: .gif)
         #expect(info.width == 192 && info.height == 108 && info.phash != nil)
         try MT.checkThumbnail(MT.analyzer.thumbnail(fake, kind: .gif), displaySize: (192, 108), "mp4-really.gif")
         let p = try #require(try c.formats(of: MT.commit(c, fake).id).primary)
-        // …but nothing sniffs content: ".gif" counts as popular, so an MP4 is stored and sent as a GIF.
         let stored = try t.probe(c.media.url(sha256: p.sha256, ext: p.ext))
-        withKnownIssue("no content sniffing: an MP4 named .gif is stored as .gif without conversion") {
-            #expect(stored.video == "gif", "stored .\(p.ext) holds \(stored.codecs)")
-        }
+        #expect(p.ext == "gif" && stored.video == "gif", "stored .\(p.ext) holds \(stored.codecs)")
     }
 
     @Test func hiddenAndUnsupportedFilesInAFolder() throws {
@@ -479,15 +476,16 @@ private func commitIsAtomic(_ c: Collection, _ s: StagingArea, _ item: StagedIte
         #expect(!FormatPolicy.exportFormats(kind: .video, hasAudio: true).isEmpty)
     }
 
-    /// H.264 in 4:4:4 with odd sides is "h264" to the policy, yet browsers, iOS and Telegram can't play it.
-    @Test func h264HighFourFourFourCountsAsPopular() throws {
+    @Test func h264HighFourFourFourIsConvertedTo420() throws {
         guard MT.has("libx264") else { return }
         let url = try MT.make("h444.mp4", ["-f", "lavfi", "-i", "testsrc=s=101x57:d=1:r=25", "-c:v", "libx264", "-pix_fmt", "yuv444p"])
         let info = MT.analyzer.analyze(url, kind: .video)
         #expect(info.width == 101 && info.height == 57)
-        withKnownIssue("compatibility ignores H.264 profile/chroma: 4:4:4 counts as popular") {
-            #expect(FormatPolicy.compatibility(kind: .video, ext: "mp4", codecs: info.codecs) == .uncommon)
-        }
+        #expect(FormatPolicy.compatibility(kind: .video, ext: "mp4", codecs: info.codecs) == .uncommon)
+        let c = try MT.collection()
+        defer { try? FileManager.default.removeItem(at: c.url) }
+        let p = try #require(try c.formats(of: MT.commit(c, url).id).primary)
+        #expect(p.codecs == "mp4/h264/-" && p.width == 100 && p.height == 56)
     }
 
     // MARK: - Same content, different names

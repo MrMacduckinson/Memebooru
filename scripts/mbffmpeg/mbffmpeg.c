@@ -72,6 +72,9 @@ int mb_probe(const char *path, mb_probe_result *out, char *err, int errLength) {
                 copy_name(out->video, avcodec_get_name(par->codec_id));
                 out->width = par->width; out->height = par->height;
                 const AVPixFmtDescriptor *d = av_pix_fmt_desc_get((enum AVPixelFormat)par->format);
+                // Match ProcessFFmpegRunner so an incompatible H.264 stream gets re-encoded.
+                if (d && par->codec_id == AV_CODEC_ID_H264 && par->format != AV_PIX_FMT_YUV420P && par->format != AV_PIX_FMT_YUVJ420P)
+                    snprintf(out->video, sizeof(out->video), "h264:%s", d->name);
                 if (d && (d->flags & AV_PIX_FMT_FLAG_ALPHA)) out->hasAlpha = 1;
                 AVDictionaryEntry *a = av_dict_get(st->metadata, "alpha_mode", NULL, AV_DICT_IGNORE_SUFFIX);
                 if (a && strcmp(a->value, "1") == 0) out->hasAlpha = 1;
