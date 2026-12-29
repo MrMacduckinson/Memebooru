@@ -43,19 +43,27 @@ final class MediaLoader {
 
     func firstFrame(_ sha: String) -> CGImage? { firstFrames.object(forKey: sha as NSString) }
 
-    /// Ask for the exact start first. Audio can precede the first video sample.
+    /// An empty leading segment is silence or audio before the first video sample.
     @discardableResult
     func prepareFirstFrame(_ url: URL, sha: String) async -> CGImage? {
         if let frame = firstFrame(sha) { return frame }
         guard !Task.isCancelled else { return nil }
-        let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+        let asset = AVURLAsset(url: url)
+        var start = CMTime.zero
+        if let track = try? await asset.loadTracks(withMediaType: .video).first,
+           let segments = try? await track.load(.segments),
+           let time = segments.first(where: { !$0.isEmpty })?.timeMapping.target.start,
+           time.isNumeric, time > .zero {
+            start = time
+        }
+        let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
         generator.maximumSize = CGSize(width: 1280, height: 1280)
         generator.requestedTimeToleranceBefore = .zero
         for tolerance in [CMTime.zero, .positiveInfinity] {
             guard !Task.isCancelled else { return nil }
             generator.requestedTimeToleranceAfter = tolerance
-            if let frame = try? await generator.image(at: .zero).image, !Task.isCancelled {
+            if let frame = try? await generator.image(at: start).image, !Task.isCancelled {
                 firstFrames.setObject(frame, forKey: sha as NSString)
                 return frame
             }

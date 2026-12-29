@@ -97,14 +97,15 @@ private final class Counter: @unchecked Sendable {
         #expect(images == n)
     }
 
-    @Test(arguments: [0, 6, 250])
+    @Test(arguments: [0, 6, 250, 1001])
     func pausedVideoUsesFirstVisibleFrameAndNeverAnotherFilesPoster(delayMs: Int) async throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).mp4")
         defer { try? FileManager.default.removeItem(at: url) }
         try await Self.writeTestVideo(to: url, delayMs: delayMs)
         let loader = MediaLoader()
-        await loader.prepareFirstFrame(url, sha: "clip")
-        let frame = try #require(loader.firstFrame("clip"))
+        let image = await loader.prepareFirstFrame(url, sha: "clip")
+        let frame = try #require(image)
+        #expect(loader.firstFrame("clip") != nil)
         let pixel = try #require(CGContext(data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 1,
                                           space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue))
         pixel.draw(frame, in: CGRect(x: 0, y: 0, width: 1, height: 1))
