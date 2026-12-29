@@ -32,18 +32,18 @@ final class AppFixture {
 
     init() throws {
         dir = FileManager.default.temporaryDirectory.appendingPathComponent("mb-app-\(UUID().uuidString)/Test.memebooru")
-        let d = UserDefaults.standard
+        let d = AppDefaults.store
         savedDefaults = Dictionary(uniqueKeysWithValues: Self.keys.map { ($0, d.object(forKey: $0)) })
         library.waybackEnabled = false                     // never talk to archive.org from a test
         library.open(dir, remember: false)                 // never becomes the collection the app opens next
         library.stagingKind = nil
         library.stagingFilter = ""
+        library.stagingGrid = true
     }
 
-    /// Puts the user's own settings back (the test host shares the app's preferences).
     func tearDown() {
         library.go(.gallery)
-        let d = UserDefaults.standard
+        let d = AppDefaults.store
         for (k, v) in savedDefaults { if let v { d.set(v, forKey: k) } else { d.removeObject(forKey: k) } }
         try? FileManager.default.removeItem(at: dir.deletingLastPathComponent())
     }
@@ -105,6 +105,221 @@ final class AppFixture {
 
 @MainActor
 @Suite(.serialized) struct StagingReviewTests {
+    @Test func selectAllKeepsOrderAndTaggingIsLimitedToTheseDrafts() async throws {
+        let f = try AppFixture(); defer { f.tearDown() }
+        let a = try f.text("apple"), b = try f.text("apple tree"), hidden = try f.text("pear")
+        let l = f.library
+        l.reloadStaging()
+        l.stagingFilter = "apple"
+        l.stagingSelecting = true
+        l.toggleSelected(b)
+        l.selectShown()
+        l.selectShown()
+        #expect(l.stagingSelection == [b.id, a.id])
+        #expect(await !l.addTagsToSelection("new -bad"))
+        #expect(l.errorMessage != nil && l.busy == nil)
+        l.errorMessage = nil
+        #expect(await l.addTagsToSelection("Fall\tFALL\nFruit"))
+        #expect(l.selectedStaged.map(\.userTags) == [["fall", "fruit"], ["fall", "fruit"]])
+        #expect(try f.staging.get(hidden.id) == hidden)
+        l.stagingFilter = "FRUIT\tTrEe"
+        #expect(l.shownStaged.map(\.id) == [b.id])
+        #expect(l.stagingSelection == [b.id])
+        #expect(try f.collection.memes.count() == 0)
+    }
+
+    @Test func listAndDetailEditsSurviveNavigationAndInvalidTagsKeepTheEditorOpen() throws {
+        let f = try AppFixture(); defer { f.tearDown() }
+        let a = try f.text("draft"), b = try f.text("two")
+        let l = f.library
+        l.go(.staging)
+        l.toggleStagedRow(a)
+        l.stagingEditor?.general = "Cat\tcat\nbird"
+        l.stagingEditor?.context = "notes"
+        l.toggleStagedRow(b)
+        let edited = try #require(try f.staging.get(a.id))
+        #expect(edited.context == "notes" && edited.userTags == ["cat", "bird"])
+        #expect(l.stagingEditor?.id == b.id)
+        l.stagingEditor?.general = "-oops"
+        l.go(.gallery)
+        #expect(l.stagingEditor?.general == "-oops" && l.section == .staging)
+        #expect(try f.staging.get(b.id) == b)
+        l.stagingEditor?.general = "ok"
+        l.toggleStagedRow(b)
+        #expect(l.stagingEditor == nil)
+        l.openStaged = a.id
+        l.stagingEditor?.verbatim = "edited by swipe"
+        l.popDetailImmediate()
+        #expect(l.openStaged == nil)
+        #expect(try f.staging.get(a.id)?.textVerbatim == "edited by swipe")
+        l.openStaged = b.id
+        l.stagingEditor?.context = "saved by search"
+        l.typedQuery = "cat"
+        #expect(try f.staging.get(b.id)?.context == "saved by search")
+        #expect(l.section == .gallery && l.stagingEditor == nil)
+    }
+
+    @Test func savingNotesPreservesNewerDraftFieldsAndAllowsFurtherEdits() throws {
+        let f = try AppFixture(); defer { f.tearDown() }
+        let item = try f.text("original")
+        let l = f.library
+        l.go(.staging)
+        l.openStaged = item.id
+        l.stagingEditor?.context = "new note"
+        var updated = item
+        updated.textExact = "updated elsewhere"
+        updated.userTags = ["extra"]
+        try f.staging.update(updated)
+        let saved = try #require(l.saveStagedEditor(item))
+        #expect(saved.userTags == ["extra"] && saved.textExact == "updated elsewhere")
+        #expect(saved.context == "new note")
+        #expect(l.stagingEditor?.general == "extra")
+        l.stagingEditor?.context = ""
+        l.go(.gallery)
+        #expect(try f.staging.get(item.id) == updated)
+    }
+
+    @Test func failedCollectionSwitchKeepsTheDraftOpen() throws {
+        let f = try AppFixture(); defer { f.tearDown() }
+        let item = try f.text("stay")
+        let l = f.library
+        l.go(.staging)
+        l.openStaged = item.id
+        l.stagingEditor?.general = "safe"
+        let file = f.dir.appendingPathComponent("file")
+        try Data().write(to: file)
+        l.open(file, remember: false)
+        #expect(l.errorMessage != nil)
+        #expect(l.openStaged == item.id && l.stagingEditor?.general == "safe")
+    }
+
+    @Test func restoringFromHistoryClearsTheOldUndoButton() throws {
+        let f = try AppFixture(); defer { f.tearDown() }
+        let a = try f.text("first"), b = try f.text("second")
+        let l = f.library
+        l.reloadStaging()
+        l.discard(a)
+        l.discard(b)
+        let batch = try #require(l.undoBatches.first)
+        l.restoreUndoBatch(batch.id)
+        #expect(l.lastUndoLabel == nil && l.stagedItems == [b])
+        #expect(l.undoBatches.filter { !$0.undone }.count == 1)
+    }
+
+    @Test func failingToRecordUndoKeepsTheEditorAndSelection() throws {
+        let f = try AppFixture(); defer { f.tearDown() }
+        let a = try f.text("first")
+        let l = f.library
+        l.reloadStaging()
+        l.stagingSelecting = true
+        l.selectShown()
+        try f.collection.db.exec("""
+            CREATE TEMP TRIGGER no_trash BEFORE INSERT ON undo_entry
+            BEGIN SELECT RAISE(FAIL, 'rollback'); END
+            """)
+        l.discardSelected()
+        #expect(l.selectedStaged == [a] && l.stagingSelecting && l.lastUndoLabel == nil)
+        let meme = Meme(kind: .text)
+        try f.collection.memes.insert(meme)
+        #expect(!l.delete(meme.id))
+        #expect(try f.collection.memes.count() == 1)
+    }
+
+    @Test func discardIsLimitedToMatchesAndUndoRestoresOnlyThose() throws {
+        let f = try AppFixture(); defer { f.tearDown() }
+        let a = try f.text("sea one"), b = try f.text("cloud"), c = try f.text("sea two")
+        let other = try f.tweet("7", handle: "sea", text: "water")
+        let l = f.library
+        l.reloadStaging()
+        l.stagingKind = .text
+        l.stagingFilter = "missing"
+        l.discardAllStaged()
+        #expect(l.stagedItems.count == 4 && l.lastUndoLabel == nil)
+        l.stagingFilter = "sea"
+        l.discardAllStaged()
+        #expect(Set(l.stagedItems.map(\.id)) == [b.id, other.id])
+        #expect(l.undoBatches.first?.count == 2)
+        l.undoLast()
+        #expect(Set(l.shownStaged.map(\.id)) == [a.id, c.id])
+    }
+
+    @Test func changingFiltersDropsHiddenSelectionsWithoutReordering() throws {
+        let f = try AppFixture(); defer { f.tearDown() }
+        let a = try f.picture("red-one.png"), b = try f.picture("blue.png"), c = try f.picture("red-two.png")
+        let l = f.library
+        l.reloadStaging()
+        l.stagingSelecting = true
+        for item in [c, b, a] { l.toggleSelected(item) }
+        l.stagingFilter = "red"
+        #expect(l.stagingSelection == [c.id, a.id])
+        l.stagingFilter = ""
+        #expect(l.selectedStaged == [c, a])
+        l.stagingKind = .tweet
+        #expect(l.stagingSelection.isEmpty)
+        l.discardSelected()
+        #expect(l.stagedItems.count == 3)
+        l.stagingKind = nil
+        l.stagingSelecting = true
+        l.toggleSelected(a)
+        l.stagingGrid = false
+        #expect(!l.stagingSelecting && l.stagingSelection.isEmpty)
+    }
+
+    @Test func selectedCommitsShareOneHistoryEntry() async throws {
+        let f = try AppFixture(); defer { f.tearDown() }
+        let a = try f.text("one"), b = try f.text("two"), c = try f.text("three")
+        let l = f.library
+        l.reloadStaging()
+        l.stagingSelecting = true
+        l.toggleSelected(c)
+        l.toggleSelected(a)
+        l.commitSelected()
+        try await f.eventually("selected commits") { try l.busy == nil && f.collection.memes.count() == 2 }
+        #expect(l.undoBatches.map(\.count) == [2])
+        #expect(l.stagedItems == [b])
+    }
+
+    @Test func discardFailureAndCoveredShortcutsKeepTheOpenDraft() throws {
+        let f = try AppFixture(); defer { f.tearDown() }
+        let a = try f.text("one")
+        try f.text("two")
+        let l = f.library
+        l.reloadStaging()
+        l.openStaged = a.id
+        try f.collection.db.exec("""
+            CREATE TEMP TRIGGER reject_trash BEFORE INSERT ON undo_entry
+            BEGIN SELECT RAISE(ABORT, 'no room'); END
+            """)
+        l.discardAndAdvance(a)
+        #expect(l.errorMessage != nil && l.openStaged == a.id)
+        try f.collection.db.exec("DROP TRIGGER reject_trash")
+        l.openStaged = a.id
+        l.openDetail(MemeID())
+        l.discardAndAdvance(a)
+        #expect(l.openStaged == a.id && l.stagedItems.count == 2)
+    }
+
+    @Test func cleanCommitChecksHiddenDuplicatesWithoutCommittingHiddenItems() async throws {
+        let f = try AppFixture(); defer { f.tearDown() }
+        try f.text("ocean")
+        let hidden = try f.text("snow")
+        let l = f.library
+        l.reloadStaging()
+        l.stagingFilter = "ocean"
+        l.commitAllClean()
+        try await f.eventually("clean commit") { l.busy == nil }
+        #expect(l.stagedItems == [hidden])
+        #expect(try f.collection.memes.count() == 1)
+        var copy = try f.text("snow")
+        copy.context = "ocean"
+        try f.staging.update(copy)
+        l.reloadStaging()
+        l.commitAllClean()
+        try await f.eventually("duplicate check") { l.busy == nil }
+        #expect(l.stagedItems.count == 2)
+        #expect(try f.collection.memes.count() == 1)
+    }
+
     @Test func failedSavesAreReportedToTheEditor() throws {
         let f = try AppFixture(); defer { f.tearDown() }
         var draft = try f.text("before")
@@ -135,6 +350,18 @@ final class AppFixture {
         #expect(f.library.setTags(m.id, normal: "new", meta: "year"))
         #expect(try f.collection.tags.resolve("year")?.kind == .meta)
         #expect(Set(f.library.tags(of: m.id).map(\.name)) == ["new", "year"])
+    }
+
+    @Test func busyCollectionStaysOpenAndTestsUseSeparatePreferences() throws {
+        #expect(AppDefaults.store !== UserDefaults.standard)
+        let f = try AppFixture(); defer { f.tearDown() }
+        let second = f.dir.deletingLastPathComponent().appendingPathComponent("Second.memebooru")
+        let original = f.collection
+        f.library.busy = "Importing…"
+        f.library.open(second, remember: false)
+        #expect(f.library.errorMessage != nil)
+        #expect(f.library.collection === original)
+        #expect(!FileManager.default.fileExists(atPath: second.path))
     }
 
     @Test func changingCollectionsClosesThePreviousDetail() throws {

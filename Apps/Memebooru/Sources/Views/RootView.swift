@@ -779,6 +779,14 @@ struct TrafficLightAligner: NSViewRepresentable {
                 observers.forEach(NotificationCenter.default.removeObserver)
                 observers = []
                 self.window = window
+                #if DEBUG
+                // macOS restores the last test window, including any compact layout from a previous run.
+                let width = UserDefaults.standard.integer(forKey: "uiTestWidth")
+                if UITesting.active, width > 0 {
+                    window.setContentSize(NSSize(width: width, height: 800))
+                    window.center()
+                }
+                #endif
                 let nc = NotificationCenter.default
                 for name in [NSWindow.didResizeNotification, NSWindow.didExitFullScreenNotification, NSWindow.didBecomeKeyNotification] {
                     observers.append(nc.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in

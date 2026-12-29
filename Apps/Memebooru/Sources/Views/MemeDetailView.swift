@@ -296,7 +296,7 @@ struct MemeDetailView: View {
                                StagedDetailView.editSymbol(meme.kind)) { library.editTarget = .meme(meme.id) }
                 }
                 if library.formats(of: meme.id).primary != nil { actionLink("Export…", "square.and.arrow.down") { exporting = true } }
-                actionLink("Delete", "trash", danger: true) { library.delete(meme.id); library.popDetailImmediate() }
+                actionLink("Delete", "trash", danger: true) { if library.delete(meme.id) { library.popDetailImmediate() } }
             }
             .padding(.leading, Space.l)   // icons line up with the Share icon inside the button above
         }

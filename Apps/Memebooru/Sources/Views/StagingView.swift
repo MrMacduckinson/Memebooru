@@ -1,49 +1,90 @@
 import SwiftUI
 import MemebooruCore
 
-/// Staging as a page: the same grid as Posts (each item opens on its own page, like a post), or a list
-/// of rows with their editors.
+/// A batch confirmation describes the exact set the user saw, even if Staging
+/// refreshes while the dialog is open.
+private struct StagingAction {
+    let ids: [String]
+    let selected: Bool
+    let discard: Bool
+    var title: String {
+        let count = plural(ids.count, "item")
+        if discard { return "Discard \(count)?" }
+        return selected ? "Commit \(count)?" : "Check \(count) for duplicates?"
+    }
+
+    var message: String {
+        if discard { return "Move \(selected ? "the selection" : "the shown items") to the trash. You can restore them from History." }
+        let scope = selected ? "Add all selected items to Posts, including possible duplicates."
+                             : "Add only the shown items without possible duplicates to Posts."
+        return scope + " Undo removes the posts without returning them to Staging."
+    }
+
+    @MainActor func apply(to library: Library) {
+        let items = selected ? library.selectedStaged : library.shownStaged
+        guard ids == items.map(\.id) else {
+            library.errorMessage = "The list changed. Review the items and try again."
+            return
+        }
+        if discard {
+            if selected { library.discardSelected() } else { library.discardAllStaged() }
+        } else {
+            if selected { library.commitSelected() } else { library.commitAllClean() }
+        }
+    }
+}
+
 struct StagingView: View {
     @Environment(Library.self) private var library
     @Environment(\.compactLayout) private var compact
-    @State private var selected: String?
+    @Environment(\.zoom) private var zoom
     @FocusState private var filterFocused: Bool
     @State private var scroll = ScrollPosition(edge: .top)
+    @State private var action: StagingAction?
 
     var body: some View {
         GeometryReader { geo in
             ScrollView {
                 let shown = library.shownStaged
-                // Rows are heavy (cards, editors): only what's on screen is built. The grid is lazy itself.
                 VStack(alignment: .leading, spacing: Space.l) {
                     header
                     if !library.stagedItems.isEmpty { toolbar }
-                    if library.stagingGrid && library.stagingSelecting { SelectionBar() }
-                    if library.stagingGrid {
+                    if library.stagingSelecting {
+                        SelectionBar { confirm(discard: $0) }
+                    }
+                    if library.stagedItems.isEmpty {
+                        EmptyState(icon: "tray", title: "Nothing pending", subtitle: "Drop files anywhere in the window or use Add in the header.")
+                    } else if shown.isEmpty {
+                        EmptyState(icon: "magnifyingglass", title: "Nothing matches", subtitle: "Try another search or clear the filters.")
+                    } else if library.stagingGrid {
                         GalleryGrid(width: geo.size.width) { box in
                             ForEach(shown, id: \.id) { StagedGalleryCell(item: $0, box: box) }
                         }
                     } else {
                         LazyVStack(alignment: .leading, spacing: Space.l) {
                             ForEach(shown, id: \.id) { item in
-                                StagedRow(item: item, expanded: selected == item.id) { selected = selected == item.id ? nil : item.id }
+                                StagedRow(item: item, compact: compact || geo.size.width < 840 * zoom)
                             }
                         }
                     }
-                    if !library.stagedItems.isEmpty && shown.isEmpty {
-                        EmptyState(icon: "magnifyingglass", title: "Nothing matches",
-                                   subtitle: "No staged items match “\(library.stagingFilter)”. Try other words or another kind.")
-                    }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
                 .pageInsets()
             }
             .scrollPosition($scroll)
         }
         .pageBackground()
+        .disabled(library.busy != nil)
+        .alert(action?.title ?? "", isPresented: Binding(get: { action != nil }, set: { if !$0 { action = nil } }),
+               presenting: action) { request in
+            Button(request.discard ? "Discard" : "Add to Posts", role: request.discard ? .destructive : nil) {
+                request.apply(to: library)
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { request in
+            Text(request.message)
+        }
         .onAppear { library.reloadStaging() }
         #if DEBUG
-        // -autoScroll <points per second>: scrolls by itself, for recording how the page behaves.
         .task {
             let speed = UserDefaults.standard.double(forKey: "autoScroll")
             guard speed > 0 else { return }
@@ -53,93 +94,156 @@ struct StagingView: View {
         #endif
     }
 
+    private func confirm(discard: Bool) {
+        guard library.finishStagedEditing() else { return }
+        let selected = library.stagingSelecting
+        let items = selected ? library.selectedStaged : library.shownStaged
+        guard !items.isEmpty else { return }
+        action = StagingAction(ids: items.map(\.id), selected: selected, discard: discard)
+    }
+
+    private var filtered: Bool {
+        library.stagingKind != nil || library.stagingFilter.contains { !$0.isWhitespace }
+    }
+
     private var header: some View {
-        VStack(alignment: .leading, spacing: Space.l) {
-            PageHeader(title: "Staging", subtitle: "\(library.stagedItems.count) pending") {
-                GlassButton(title: "Commit all clean") { library.commitAllClean() }
-                    .disabled(library.stagedItems.isEmpty)
-                GlassButton(title: "Discard all", tint: Theme.danger) { library.discardAllStaged() }
-                    .disabled(library.stagedItems.isEmpty)
-                GlassButton(title: "Add files", symbol: "plus", prominent: true) { library.presentFileImporter = true }
+        let total = library.stagedItems.count
+        let count = library.shownStaged.count
+        let summary = filtered && total > 0 ? "\(count) of \(total)" : "\(total) pending"
+        return PageHeader(title: "Staging", subtitle: summary) {
+            if total > 0 && !library.stagingSelecting {
+                GlassButton(title: "Commit clean…") { confirm(discard: false) }
+                .disabled(count == 0)
+                .help("Add only the shown items with no possible duplicates.")
+                .accessibilityIdentifier("staging.clean")
+                GlassButton(title: filtered ? "Discard shown…" : "Discard all…", tint: Theme.danger) { confirm(discard: true) }
+                    .disabled(count == 0)
+                    .accessibilityIdentifier("staging.discard")
             }
-            if library.stagedItems.isEmpty {
-                EmptyState(icon: "tray", title: "Nothing pending", subtitle: "Drop files anywhere in the window, or use Add in the header.")
-            }
+            GlassButton(title: "Add files", symbol: "plus", prominent: true) { library.presentFileImporter = true }
         }
     }
 
     private var toolbar: some View {
-        @Bindable var lib = library
-        let counts = Dictionary(grouping: library.stagedItems, by: \.kind).mapValues(\.count)
-        let layout = compact ? AnyLayout(VStackLayout(alignment: .leading, spacing: Space.s))
-                             : AnyLayout(HStackLayout(spacing: Space.m))
-        return layout {
-            if counts.count > 1 { KindTabs(counts: counts, total: library.stagedItems.count, selection: $lib.stagingKind) }
+        let counts = library.stagedItems.reduce(into: [MemeKind: Int]()) { $0[$1.kind, default: 0] += 1 }
+        return VStack(alignment: .leading, spacing: Space.m) {
             ViewThatFits(in: .horizontal) {
-                HStack(spacing: Space.m) { layoutControls; filterField.frame(width: compact ? 144 : 200) }
-                VStack(alignment: .leading, spacing: Space.s) { layoutControls; filterField.frame(maxWidth: .infinity) }
+                HStack(spacing: Space.m) { filterField.frame(minWidth: 180, maxWidth: 360); Spacer(minLength: 0); layoutControls }
+                VStack(alignment: .leading, spacing: Space.s) { filterField; layoutControls }
             }
-            .frame(maxWidth: counts.count > 1 ? nil : .infinity, alignment: compact ? .leading : .trailing)
+            if counts.count > 1 || filtered {
+                let kind = Binding(get: { library.stagingKind }, set: { if library.finishStagedEditing() { library.stagingKind = $0 } })
+                KindTabs(counts: counts, total: library.stagedItems.count, selection: kind)
+            }
         }
     }
 
     private var layoutControls: some View {
-        @Bindable var lib = library
+        let grid = Binding(get: { library.stagingGrid }, set: { if library.finishStagedEditing() { library.stagingGrid = $0 } })
         return HStack(spacing: Space.m) {
             if library.stagingGrid {
-                LinkText(text: library.stagingSelecting ? "Done selecting" : "Select", size: 12, weight: library.stagingSelecting ? .bold : .regular) {
+                GlassButton(title: library.stagingSelecting ? "Done" : "Select", symbol: "checkmark.circle") {
                     library.stagingSelecting.toggle()
                 }
-                .help("Choose several items: combine pictures into one meme, or commit / discard them together. ⌘-click also selects.")
+                .help("Choose several items. On Mac you can also ⌘-click a thumbnail.")
                 .accessibilityIdentifier("staging.select")
             }
-            LayoutTabs(grid: $lib.stagingGrid)
-        }.fixedSize()
+            LayoutTabs(grid: grid)
+        }
+        .fixedSize()
     }
 
     private var filterField: some View {
-        @Bindable var lib = library
-        return TextField("", text: $lib.stagingFilter, prompt: Text("Find in staging").foregroundStyle(Theme.faint))
-            .textFieldStyle(.plain).zfont(12).focused($filterFocused)
-            .accessibilityIdentifier("stagingFilter")
-            .fieldChrome(focused: filterFocused)
+        let term = Binding(get: { library.stagingFilter }, set: { if library.finishStagedEditing() { library.stagingFilter = $0 } })
+        return HStack(spacing: Space.s) {
+            Image(systemName: "magnifyingglass").foregroundStyle(Theme.muted)
+            TextField("", text: term, prompt: Text("Find in staging").foregroundStyle(Theme.faint))
+                .textFieldStyle(.plain).zfont(12).focused($filterFocused)
+                .accessibilityLabel("Find in staging").accessibilityIdentifier("stagingFilter")
+                .help("Search tags, filenames, text and tweet authors.")
+            if !term.wrappedValue.isEmpty {
+                Button { term.wrappedValue = ""; filterFocused = true } label: {
+                    Image(systemName: "xmark.circle.fill").foregroundStyle(Theme.muted)
+                }
+                .buttonStyle(.plain).linkPointer().accessibilityLabel("Clear search").accessibilityIdentifier("staging.clear")
+            }
+        }
+        .fieldChrome(focused: filterFocused, height: compact ? 36 : 32)
     }
 }
 
-/// What to do with the chosen items: combine the pictures, commit or discard them all.
-struct SelectionBar: View {
+private struct SelectionBar: View {
     @Environment(Library.self) private var library
+    @Environment(\.archiveLayout) private var layout
+    let confirm: (Bool) -> Void
+    @State private var addingTags = false
+    @State private var tags = ""
+    @FocusState private var focused: Bool
+
     var body: some View {
         let chosen = library.selectedStaged
-        let pictures = chosen.filter(Library.combinable)
-        let summary = HStack(spacing: Space.s) {
-            Image(systemName: "checkmark.circle.fill").font(.system(size: 13)).foregroundStyle(Theme.link)
-            Text(chosen.isEmpty ? "Click items to choose them; pictures are combined in the order you click them."
-                                : "\(chosen.count) chosen").zfont(12).foregroundStyle(Theme.text)
+        let all = !chosen.isEmpty && chosen.count == library.shownStaged.count
+        let narrow = layout.width < 450
+        let summary = HStack(spacing: Space.m) {
+            Text("\(chosen.count) selected").zfont(12, .bold).foregroundStyle(Theme.text)
+                .accessibilityIdentifier("selection.count")
+            LinkText(text: all ? "Clear" : "Select all", size: 12) {
+                if all { library.stagingSelection = [] } else { library.selectShown() }
+            }
+            .accessibilityIdentifier("selection.all")
+            .disabled(library.shownStaged.isEmpty)
         }
         let actions = Group {
-            GlassButton(title: pictures.count >= 2 ? "Combine \(pictures.count) pictures" : "Combine pictures", symbol: "rectangle.split.2x1", prominent: true) {
-                library.compositeEditor = .new(pictures.map(\.id))
+            if chosen.count >= 2 && chosen.allSatisfy(Library.combinable) {
+                GlassButton(title: "Combine", symbol: narrow ? nil : "rectangle.split.2x1") {
+                    library.compositeEditor = .new(chosen.map(\.id))
+                }
+                .accessibilityIdentifier("selection.combine")
             }
-            .disabled(pictures.count < 2 || pictures.count != chosen.count)
-            .help(pictures.count != chosen.count ? "Only pictures can be combined (not GIFs, videos, tweets or texts)." : "Put them together into one meme")
-            .accessibilityIdentifier("selection.combine")
-            GlassButton(title: "Commit") { library.commitSelected() }.disabled(chosen.isEmpty)
-            GlassButton(title: "Discard", tint: Theme.danger) { library.discardSelected() }.disabled(chosen.isEmpty)
-            GlassButton(title: "Cancel") { library.stagingSelecting = false }
+            GlassButton(title: narrow ? "Tags…" : "Add tags", symbol: narrow ? nil : "tag") { addingTags.toggle(); focused = addingTags }
+                .accessibilityLabel("Add tags")
+                .accessibilityIdentifier("selection.tags")
+            GlassButton(title: "Commit", prominent: true) { confirm(false) }
+                .accessibilityIdentifier("selection.commit")
+            GlassButton(title: "Discard", tint: Theme.danger) { confirm(true) }
+                .accessibilityIdentifier("selection.discard")
         }
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: Space.s) { summary; Spacer(minLength: Space.m); actions }
-            VStack(alignment: .leading, spacing: Space.s) {
-                summary
-                FlowLayout(spacing: Space.s, lineSpacing: Space.s) { actions }
+        .disabled(chosen.isEmpty)
+
+        VStack(alignment: .leading, spacing: Space.m) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: Space.s) { summary; Spacer(minLength: Space.m); actions }
+                VStack(alignment: .leading, spacing: Space.s) {
+                    summary
+                    FlowLayout(spacing: Space.s, lineSpacing: Space.s) { actions }
+                }
+            }
+            if addingTags {
+                Rule()
+                Text("Add general tags to \(plural(chosen.count, "draft")). Existing tags stay in place.")
+                    .zfont(12).foregroundStyle(Theme.muted)
+                HStack(spacing: Space.s) {
+                    TextField("Space-separated tags", text: $tags)
+                        .textFieldStyle(.plain).zfont(13).foregroundStyle(Theme.general)
+                        .focused($focused).fieldChrome(focused: focused)
+                        .autocorrectionDisabled().onSubmit(apply)
+                        .accessibilityIdentifier("selection.tagField")
+                    GlassButton(title: "Apply", prominent: true, action: apply)
+                        .disabled(chosen.isEmpty || !tags.contains { !$0.isWhitespace })
+                        .accessibilityIdentifier("selection.apply")
+                }
             }
         }
-        .padding(.horizontal, Space.m).padding(.vertical, Space.s)
-        .background(RoundedRectangle(cornerRadius: 4).fill(Theme.paper))
-        .overlay(RoundedRectangle(cornerRadius: 4).stroke(Theme.border))
+        .padding(Space.m)
+        .background(RoundedRectangle(cornerRadius: Theme.cardRadius).fill(Theme.paper))
+        .overlay(RoundedRectangle(cornerRadius: Theme.cardRadius).stroke(Theme.border))
+    }
+
+    private func apply() {
+        Task { if await library.addTagsToSelection(tags) { addingTags = false; tags = "" } }
     }
 }
+
 
 /// "Grid  List" — how Staging lays out its items.
 struct LayoutTabs: View {
@@ -165,17 +269,11 @@ struct LayoutTabs: View {
 struct StagedRow: View {
     @Environment(Library.self) private var library
     @Environment(\.zoom) private var zoom
-    @Environment(\.compactLayout) private var compact
     let item: StagedItem
-    let expanded: Bool
-    let toggle: () -> Void
-    @State private var userTags = ""
-    @State private var metaTags = ""
-    @State private var textExact = ""
-    @State private var textVerbatim = ""
-    @State private var context = ""
-
-    private var thumbSide: CGFloat { (expanded ? 240 : 96) * zoom }
+    let compact: Bool
+    private var expanded: Bool { library.stagingEditor?.id == item.id }
+    private var thumbSide: CGFloat { compact ? 88 : (expanded ? 192 : 96) * min(zoom, 1.2) }
+    private func toggle() { library.toggleStagedRow(item) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: compact ? Space.m : Space.l) {
@@ -187,12 +285,12 @@ struct StagedRow: View {
                 layout {
                     StagedTweetPreview(item: item).frame(maxWidth: compact ? .infinity : 480)
                     VStack(alignment: .leading, spacing: Space.s) {
-                        HStack(spacing: Space.l) {
+                        FlowLayout(spacing: Space.m, lineSpacing: Space.s) {
                             LinkText(text: expanded ? "Done editing" : "Edit tags and text", color: Theme.link, size: 12, weight: .bold) { toggle() }
                             let model = library.tweetModel(staged: item, withQuote: false)
                             if !model.media.isEmpty {
                                 LinkText(text: model.mediaOnly ? "Show as tweet" : "Show as media only", color: Theme.link, size: 12, weight: .bold) {
-                                    library.toggleTweetDisplay(staged: item)
+                                    if let saved = library.saveStagedEditor(item) { library.toggleTweetDisplay(staged: saved) }
                                 }
                             }
                         }
@@ -217,20 +315,18 @@ struct StagedRow: View {
                     actions
                 }
             }
-            if expanded {
+            if expanded, let editor = library.stagingEditor {
+                @Bindable var fields = editor
                 VStack(alignment: .leading, spacing: Space.m) {
-                    Field(title: "General tags", text: $userTags, tint: Theme.general, onCommit: { save() })
-                    Field(title: "Meta tags", text: $metaTags, tint: Theme.meta, onCommit: { save() })
-                    Field(title: "Text", text: $textExact, onCommit: { save() })
-                    Field(title: "Verbatim", text: $textVerbatim, onCommit: { save() })
-                    Field(title: "Context", text: $context, lines: 3, onCommit: { save() })
-                    HStack { Spacer(); GlassButton(title: "Save") { save() } }.frame(maxWidth: Theme.fieldMaxWidth)
+                    Field(title: "General tags", text: $fields.general, tint: Theme.general, onCommit: { library.saveStagedEditor(item) })
+                        .accessibilityIdentifier("row.tags")
+                    Field(title: "Meta tags", text: $fields.meta, tint: Theme.meta, onCommit: { library.saveStagedEditor(item) })
+                    Field(title: "Text", text: $fields.text, onCommit: { library.saveStagedEditor(item) })
+                    Field(title: "Verbatim", text: $fields.verbatim, onCommit: { library.saveStagedEditor(item) })
+                    Field(title: "Context", text: $fields.context, lines: 3, onCommit: { library.saveStagedEditor(item) })
+                    HStack { Spacer(); GlassButton(title: "Save", prominent: true) { toggle() }.accessibilityIdentifier("row.save") }.frame(maxWidth: Theme.fieldMaxWidth)
                 }
                 .padding(.leading, compact || item.kind == .tweet ? 0 : thumbSide + Space.l)   // editor lines up with the text column
-                .task(id: item.id) {
-                    userTags = item.userTags.joined(separator: " "); metaTags = item.suggestedTags.joined(separator: " ")
-                    textExact = item.textExact ?? ""; textVerbatim = item.textVerbatim ?? ""; context = item.context ?? ""
-                }
             }
         }
         .card()
@@ -239,11 +335,14 @@ struct StagedRow: View {
     }
 
     @ViewBuilder private var title: some View {
-        let name = LinkText(text: item.originalName ?? item.id, color: Theme.link, size: 13, weight: .bold) { toggle() }
-        let origin = Text("\(item.kind.categoryName) · from \(item.source)").zfont(11).foregroundStyle(Theme.muted)
-        if compact { name; origin } else {
-            HStack(alignment: .firstTextBaseline, spacing: Space.s) { name; origin }
+        let name = item.kind == .text || item.kind == .article ? item.reviewTitle : item.originalName ?? item.reviewTitle
+        Button(action: toggle) {
+            Text(name).zfont(13, .bold).foregroundStyle(Theme.link).lineLimit(1).truncationMode(.middle)
         }
+        .buttonStyle(.plain).linkPointer().help(name)
+        .accessibilityIdentifier("row.edit")
+        Text("\(item.kind.categoryName) · from \(item.source)").zfont(11).foregroundStyle(Theme.muted)
+            .lineLimit(1).truncationMode(.middle)
     }
 
     private var tags: some View {
@@ -273,21 +372,13 @@ struct StagedRow: View {
 
     private var actions: some View {
         HStack(spacing: Space.s) {
-            GlassButton(title: item.willConvert && library.canConvert ? "Convert & commit" : "Commit", prominent: true) { if save() { library.commit(item) } }
+            GlassButton(title: item.willConvert && library.canConvert ? "Convert & commit" : "Commit", prominent: true) {
+                if let saved = library.saveStagedEditor(item) { library.commit(saved) }
+            }
+            .accessibilityIdentifier("row.commit")
             GlassIconButton(symbol: "trash", tint: Theme.danger) { library.discard(item) }
+                .accessibilityLabel("Discard").accessibilityIdentifier("row.discard")
         }
-    }
-
-    @discardableResult
-    private func save() -> Bool {
-        guard expanded else { return true }
-        var i = item
-        i.userTags = userTags.split(separator: " ").map(String.init)
-        i.suggestedTags = metaTags.split(separator: " ").map(String.init)
-        i.textExact = textExact.isEmpty ? nil : textExact
-        i.textVerbatim = textVerbatim.isEmpty ? nil : textVerbatim
-        i.context = context.isEmpty ? nil : context
-        return i == item || library.updateStaged(i)
     }
 }
 
@@ -410,7 +501,7 @@ struct KindTabs: View {
     var body: some View {
         FlowLayout(spacing: Space.l) {
             tab(nil, "All", total)
-            ForEach(MemeKind.allCases.filter { counts[$0] != nil }, id: \.self) { k in tab(k, k.categoryName, counts[k] ?? 0) }
+            ForEach(MemeKind.allCases.filter { counts[$0] != nil || $0 == selection }, id: \.self) { k in tab(k, k.categoryName, counts[k] ?? 0) }
         }
     }
 

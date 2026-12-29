@@ -145,13 +145,17 @@ extension StagingArea {
     public func fillMediaSizes() throws -> Int {
         let all = try db.query("SELECT * FROM staged WHERE kind = 'tweet'", [], StagingArea.row)
         var changed = 0
-        for var item in all {
-            guard case .tweet(var p) = item.payload, p.mediaSizes == nil,
+        for item in all {
+            guard case .tweet(let p) = item.payload, p.mediaSizes == nil,
                   let tw = (try? Data(contentsOf: fileURL(item))).flatMap(FetchedTweet.parse(raw:)) else { continue }
-            p.mediaSizes = tw.mediaSizes ?? []
-            item.payload = .tweet(p)
-            try update(item)
-            changed += 1
+            // The user can edit or discard this draft while its saved JSON is being read.
+            try db.transaction {
+                guard let current = try get(item.id), current.sha256 == item.sha256,
+                      case .tweet(var payload) = current.payload, payload.mediaSizes == nil else { return }
+                payload.mediaSizes = tw.mediaSizes ?? []
+                try db.run("UPDATE staged SET payload = ? WHERE id = ?", [try MemePayload.tweet(payload).encodeJSON(), item.id])
+                changed += db.changes
+            }
         }
         return changed
     }

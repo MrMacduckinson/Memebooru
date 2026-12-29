@@ -13,14 +13,15 @@ struct StagedGalleryCell: View {
     var body: some View {
         Button { open() } label: {
             StagedArt(item: item, size: StagedArt.fitted(item, in: box, library: library), hover: hovered)
+                .overlay(alignment: .topLeading) { if library.stagingSelecting { check } }
                 .frame(width: box.width, height: box.height)
                 .contentShape(Rectangle())
-                .overlay(alignment: .topLeading) { if library.stagingSelecting { check } }
         }
         .buttonStyle(.plain).linkPointer()
         .accessibilityIdentifier("stagedCell")
         .accessibilityLabel(item.reviewTitle)
         .accessibilityValue(item.kind.categoryName)
+        .accessibilityAddTraits(library.stagingSelection.contains(item.id) ? .isSelected : [])
         .contextMenu {
             Button("Show \(item.kind.categoryName)") { library.stagingKind = item.kind }
             Button(item.willConvert && library.canConvert ? "Convert & commit" : "Commit") { library.commit(item) }
@@ -45,9 +46,9 @@ extension StagedGalleryCell {
         ZStack {
             Circle().fill(n != nil ? Theme.link : Theme.paper.opacity(0.9))
             Circle().stroke(n != nil ? Color.white : Theme.buttonBorder, lineWidth: 1.5)
-            if let n { Text("\(n + 1)").font(.system(size: 11, weight: .heavy)).foregroundStyle(.white) }
+            if let n { Text("\(n + 1)").font(.system(size: 11, weight: .heavy)).foregroundStyle(.white).lineLimit(1).minimumScaleFactor(0.65).padding(2) }
         }
-        .frame(width: 22, height: 22)
+        .frame(width: (n ?? 0) >= 99 ? 32 : 22, height: (n ?? 0) >= 99 ? 32 : 22)
         .shadow(color: .black.opacity(0.25), radius: 1.5, y: 1)
         .padding(Space.s)
     }
@@ -172,21 +173,9 @@ extension Library {
 struct StagedDetailView: View {
     @Environment(Library.self) private var library
     @Environment(\.zoom) private var zoom
+    @Environment(\.archiveLayout) private var layout
     let item: StagedItem
-    @State private var userTags: String
-    @State private var metaTags: String
-    @State private var textExact: String
-    @State private var textVerbatim: String
-    @State private var context: String
-
-    init(item: StagedItem) {
-        self.item = item
-        _userTags = State(initialValue: item.userTags.joined(separator: " "))
-        _metaTags = State(initialValue: item.suggestedTags.joined(separator: " "))
-        _textExact = State(initialValue: item.textExact ?? "")
-        _textVerbatim = State(initialValue: item.textVerbatim ?? "")
-        _context = State(initialValue: item.context ?? "")
-    }
+    @Bindable var editor: StagingEditor
 
     var body: some View {
         GeometryReader { geo in
@@ -212,14 +201,16 @@ struct StagedDetailView: View {
 
     private func columns(_ item: StagedItem, _ geo: GeometryProxy) -> some View {
         let wide = geo.size.width >= 760
-        let layout = wide ? AnyLayout(HStackLayout(alignment: .top, spacing: Space.xxl))
+        let columns = wide ? AnyLayout(HStackLayout(alignment: .top, spacing: Space.xxl))
                           : AnyLayout(VStackLayout(alignment: .leading, spacing: Space.l))
         let main = mainColumn(item, geo, wide: wide)
+        let inset = wide ? 0 : min(Space.m, max(0, (geo.size.width - sideWidth) / 2 - layout.gutter))
         let side = sideColumn(item, wide: wide)
             .frame(width: wide ? sideWidth : nil)
             .frame(maxWidth: wide ? nil : .infinity, alignment: .leading)
             .metadataPanel()
-        return layout { main; side }
+            .padding(.horizontal, inset)
+        return columns { main; side }
     }
 
     private var sideWidth: CGFloat { Theme.detailSidebarWidth * min(zoom, 1.2) }
@@ -227,13 +218,7 @@ struct StagedDetailView: View {
     /// The item with this page's edits, saved.
     @discardableResult
     private func save(_ item: StagedItem) -> StagedItem? {
-        var i = item
-        i.userTags = userTags.split(separator: " ").map(String.init)
-        i.suggestedTags = metaTags.split(separator: " ").map(String.init)
-        i.textExact = textExact.isEmpty ? nil : textExact
-        i.textVerbatim = textVerbatim.isEmpty ? nil : textVerbatim
-        i.context = context.isEmpty ? nil : context
-        return i == item || library.updateStaged(i) ? i : nil
+        library.saveStagedEditor(item)
     }
 
     private func go(_ item: StagedItem, _ delta: Int) {
@@ -282,7 +267,8 @@ struct StagedDetailView: View {
         case .audio:
             if let url { MediaPlayer(url: url, isAudio: true).id(item.sha256) }
         case .text, .article:
-            TextField("", text: $textVerbatim, axis: .vertical)
+            TextField("", text: $editor.verbatim, axis: .vertical)
+                .accessibilityIdentifier("stagedText")
                 .lineLimit(1...).textFieldStyle(.plain).zfont(17).lineSpacing(4)
                 .foregroundStyle(Theme.text)
                 .onSubmit { save(item) }
@@ -348,7 +334,6 @@ struct StagedDetailView: View {
                     .overlay(Image(systemName: item.kind.symbol).font(.system(size: 18)).foregroundStyle(Theme.muted))
                 VStack(alignment: .leading, spacing: Space.xs) {
                     Text(title(item)).dfont(24).foregroundStyle(Theme.text).lineLimit(2)
-                        .shadow(color: .white.opacity(0.65), radius: 0, y: 1)
                         .shadow(color: .white.opacity(0.7), radius: 0, x: 0, y: 1)
                         .accessibilityIdentifier("stagedTitle")
                     HStack(spacing: Space.xs) {
@@ -375,15 +360,15 @@ struct StagedDetailView: View {
         VStack(alignment: .leading, spacing: Space.l) {
             if wide { neighbors(item) }
             SectionBlock("Tags") {
-                TagFields(general: $userTags, meta: $metaTags) { save(item) }
+                TagFields(general: $editor.general, meta: $editor.meta) { save(item) }
             }
-            PostNotes(kind: item.kind, text: $textExact, verbatim: $textVerbatim, context: $context) { save(item) != nil }
+            PostNotes(kind: item.kind, text: $editor.text, verbatim: $editor.verbatim, context: $editor.context) { save(item) != nil }
             if !wide {
                 if item.compatibility == .uncommon { StagedFormatChoice(item: item) }
                 duplicates(item)
-                neighbors(item)
             }
             actions(item)
+            if !wide { neighbors(item) }
             details(item)
         }
     }
@@ -467,7 +452,9 @@ struct StagedDetailView: View {
             }
             .padding(.leading, Space.l)   // icons line up with the Commit icon inside the button above
 
+            #if os(macOS)
             Text("⌘↩ commit · ⌘⌫ discard · ⌘← ⌘→ previous / next").zfont(11).foregroundStyle(Theme.muted)
+            #endif
         }
     }
 

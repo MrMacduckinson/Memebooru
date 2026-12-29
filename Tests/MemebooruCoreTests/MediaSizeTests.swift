@@ -74,6 +74,31 @@ private struct AnyBytes: HTTPClient, TweetSource {
         #expect(p.mediaSizes == nil && p.mediaSize(order: 0) == nil)
     }
 
+    @Test func fillingSizesPreservesEditsMadeAfterTheInitialRead() throws {
+        let t = try TempCollection()
+        let staging = t.collection.staging
+        let json = t.url.appendingPathComponent("tweet.json")
+        for id in ["42", "43"] {
+            try JSONSerialization.data(withJSONObject: ["rest_id": id, "legacy": ["full_text": "text"]]).write(to: json)
+            let p = TweetPayload(tweetID: id, url: "u", authorName: "U", handle: "u")
+            try staging.add(file: json, source: "x:u", kind: .tweet, payload: .tweet(p))
+        }
+        // Whichever row gets its sizes first, edit the other one before it is processed.
+        try t.collection.db.exec("""
+            CREATE TEMP TRIGGER edit_next AFTER UPDATE OF payload ON staged WHEN OLD.context IS NULL AND NEW.context IS NULL
+            BEGIN
+                UPDATE staged SET context = 'edited', user_tags = '["favorite"]',
+                    payload = '{"display":"media",' || substr(payload, 2) WHERE id != NEW.id;
+            END
+            """)
+        #expect(try staging.fillMediaSizes() == 2)
+        let edited = try #require(try staging.list().first { $0.context == "edited" })
+        #expect(edited.userTags == ["favorite"])
+        guard case .tweet(let payload) = edited.payload else { Issue.record("not a tweet"); return }
+        #expect(payload.display == .media && payload.mediaSizes == [])
+        #expect(try staging.fillMediaSizes() == 0)
+    }
+
     @Test func retryTimeIsTheEarliestWaitingTweet() throws {
         let t = try TempCollection()
         let q = t.collection.wayback

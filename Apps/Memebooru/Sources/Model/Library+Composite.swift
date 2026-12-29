@@ -26,28 +26,52 @@ extension Library {
         if let i = stagingSelection.firstIndex(of: item.id) { stagingSelection.remove(at: i) } else { stagingSelection.append(item.id) }
     }
 
-    var selectedStaged: [StagedItem] { stagingSelection.compactMap { id in stagedItems.first { $0.id == id } } }
+    func pruneStagingSelection() {
+        guard !stagingSelection.isEmpty else { return }
+        let visible = Set(shownStaged.map(\.id))
+        stagingSelection.removeAll { !visible.contains($0) }
+    }
+
+    func selectShown() {
+        let chosen = Set(stagingSelection)
+        stagingSelection += shownStaged.map(\.id).filter { !chosen.contains($0) }
+    }
+
+    var selectedStaged: [StagedItem] {
+        guard !stagingSelection.isEmpty else { return [] }
+        let visible = Dictionary(uniqueKeysWithValues: shownStaged.map { ($0.id, $0) })
+        return stagingSelection.compactMap { visible[$0] }
+    }
 
     /// Only plain pictures can go into a combined picture (not GIFs, videos, tweets, or one that's combined already).
     static func combinable(_ item: StagedItem) -> Bool { item.kind == .image && item.payload.composite == nil }
 
-    func commitSelected() {
-        let items = selectedStaged
-        stagingSelecting = false
-        for i in items { commit(i) }
-    }
-
-    func discardSelected() {
-        guard let c = collection else { return }
-        let items = selectedStaged
-        stagingSelecting = false
-        do { lastUndoLabel = try c.discardStaged(items); reloadStaging(); refreshUndo() } catch { errorMessage = "\(error)" }
+    func addTagsToSelection(_ text: String) async -> Bool {
+        let names = text.split(whereSeparator: \.isWhitespace).map(String.init)
+        let ids = selectedStaged.map(\.id)
+        guard let staging, !names.isEmpty, !ids.isEmpty, busy == nil else { return false }
+        busy = "Adding tags…"
+        let result = await MediaLoader.run { Result { try staging.addTags(names, to: ids) } }
+        guard self.staging === staging else { return false }
+        busy = nil
+        switch result {
+        case .success(let count):
+            reloadStaging()
+            notice = count == 0 ? "These tags are already present." : "Added tags to \(plural(count, "draft"))."
+            noticeAction = nil
+            return true
+        case .failure(let error):
+            errorMessage = "\(error)"
+            return false
+        }
     }
 
     /// From a picture's page: back to the grid, choosing pictures to combine it with.
     func startCombining(with item: StagedItem) {
         openStaged = nil
         stagingKind = nil
+        stagingFilter = ""
+        stagingGrid = true
         stagingSelecting = true
         stagingSelection = [item.id]
     }

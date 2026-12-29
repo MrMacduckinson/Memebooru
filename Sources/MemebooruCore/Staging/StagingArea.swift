@@ -185,6 +185,32 @@ public final class StagingArea: @unchecked Sendable {
         }
     }
 
+    /// Append general tags to a selection of drafts, returning the number changed.
+    @discardableResult
+    public func addTags(_ tags: [String], to ids: [String]) throws -> Int {
+        guard !ids.isEmpty, !tags.isEmpty else { return 0 }
+        let names = Self.ordered(try tags.map(TagName.normalize))
+        return try db.transaction {
+            var changed = 0
+            let decoder = JSONDecoder()
+            for id in Self.ordered(ids) {
+                // Read the latest tags under the write lock. Never overwrite malformed data as an empty list.
+                let sql = "SELECT user_tags, suggested_tags FROM staged WHERE id = ? AND parent_id IS NULL"
+                guard let (user, meta) = try db.first(sql, [id], { row in
+                    (row.isNull(0) ? [] : try decoder.decode([String].self, from: row.data(0)),
+                     row.isNull(1) ? [] : try decoder.decode([String].self, from: row.data(1)))
+                }) else { throw CollectionError("The selection contains an unavailable draft.") }
+                let existing = Set((user + meta).compactMap { try? TagName.normalize($0) })
+                let extra = names.filter { !existing.contains($0) }
+                guard !extra.isEmpty else { continue }
+                try db.run("UPDATE staged SET user_tags = ? WHERE id = ?", [Self.json(user + extra), id])
+                guard db.changes == 1 else { throw CollectionError("Could not save draft tags.") }
+                changed += 1
+            }
+            return changed
+        }
+    }
+
     // MARK: - Duplicates
 
     /// Exact (same bytes) and near (pHash within threshold) matches in the collection and among other staged items.

@@ -16,18 +16,61 @@ enum UITesting {
         nil
         #endif
     }()
-    static var active: Bool { collection != nil }
+    static let unitTests = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+    static var active: Bool { collection != nil || unitTests }
 }
 
-/// Where the app keeps its preferences: the user's own, or — under UI tests — a fresh set each launch.
+/// Unit and UI tests each get a fresh set of preferences, separate from the user's.
 enum AppDefaults {
     nonisolated(unsafe) static let store: UserDefaults = {
         guard UITesting.active else { return .standard }
-        let name = "dev.mrmacduckinson.memebooru.uitest-prefs"
-        let d = UserDefaults(suiteName: name) ?? .standard
+        let name = "dev.mrmacduckinson.memebooru." + (UITesting.unitTests ? "test-prefs" : "uitest-prefs")
+        guard let d = UserDefaults(suiteName: name) else { preconditionFailure("Missing test preferences") }
         d.removePersistentDomain(forName: name)
         return d
     }()
+}
+
+/// The staging list and detail page edit the same fields.
+@Observable @MainActor
+final class StagingEditor {
+    private var saved: StagedItem
+    var id: String { saved.id }
+    var general = ""
+    var meta = ""
+    var text = ""
+    var verbatim = ""
+    var context = ""
+
+    init(_ item: StagedItem) {
+        saved = item
+        refresh(item)
+    }
+
+    func refresh(_ item: StagedItem) {
+        saved = item
+        general = item.userTags.joined(separator: " ")
+        meta = item.suggestedTags.joined(separator: " ")
+        text = item.textExact ?? ""
+        verbatim = item.textVerbatim ?? ""
+        context = item.context ?? ""
+    }
+
+    /// Apply only the fields edited here. Other fields may have changed since the page opened.
+    func applying(to item: StagedItem) throws -> StagedItem {
+        var copy = item
+        func tags(_ line: String) throws -> [String] {
+            var seen = Set<String>()
+            return try line.split(whereSeparator: \.isWhitespace).map { try TagName.normalize(String($0)) }
+                .filter { seen.insert($0).inserted }
+        }
+        if general != saved.userTags.joined(separator: " ") { copy.userTags = try tags(general) }
+        if meta != saved.suggestedTags.joined(separator: " ") { copy.suggestedTags = try tags(meta) }
+        if text != (saved.textExact ?? "") { copy.textExact = text.isEmpty ? nil : text }
+        if verbatim != (saved.textVerbatim ?? "") { copy.textVerbatim = verbatim.isEmpty ? nil : verbatim }
+        if context != (saved.context ?? "") { copy.context = context.isEmpty ? nil : context }
+        return copy
+    }
 }
 
 /// App-wide state: the open collection, search results, staging, thumbnails.
@@ -57,17 +100,27 @@ final class Library {
     private(set) var stagedItems: [StagedItem] = [] { didSet { shownStagedCache = nil } }
     /// Staging shows one kind (thousands of imported tweets bury everything else) and/or matching words.
     var stagingKind: MemeKind? = AppDefaults.store.string(forKey: "stagingKind").flatMap(MemeKind.init(rawValue:)) {
-        didSet { AppDefaults.store.set(stagingKind?.rawValue, forKey: "stagingKind") }
+        didSet { AppDefaults.store.set(stagingKind?.rawValue, forKey: "stagingKind"); pruneStagingSelection() }
     }
     var stagingFilter: String = AppDefaults.store.string(forKey: "stagingFilter") ?? "" {
-        didSet { AppDefaults.store.set(stagingFilter, forKey: "stagingFilter") }
+        didSet { AppDefaults.store.set(stagingFilter, forKey: "stagingFilter"); pruneStagingSelection() }
     }
     /// Staging as a grid of thumbnails like Posts (true) or as a list of rows with editors.
     var stagingGrid: Bool = AppDefaults.store.object(forKey: "stagingGrid") == nil || AppDefaults.store.bool(forKey: "stagingGrid") {
-        didSet { AppDefaults.store.set(stagingGrid, forKey: "stagingGrid") }
+        didSet {
+            AppDefaults.store.set(stagingGrid, forKey: "stagingGrid")
+            if !stagingGrid { stagingSelecting = false }
+        }
     }
     /// The staged item open on its own page (like a post's page), if any.
-    var openStaged: String?
+    var openStaged: String? {
+        didSet {
+            if openStaged != oldValue {
+                stagingEditor = openStaged.flatMap { id in stagedItems.first { $0.id == id }.map(StagingEditor.init) }
+            }
+        }
+    }
+    private(set) var stagingEditor: StagingEditor?
     /// Staging grid in selection mode (to combine pictures, or commit / discard several at once);
     /// the chosen items in the order they were picked (the order they're combined in).
     var stagingSelecting = false { didSet { if !stagingSelecting { stagingSelection = [] } } }
@@ -144,7 +197,7 @@ final class Library {
 
     func openLastOrDefault() {
         // Unit tests run inside the app: they open their own throwaway collections, never the real one.
-        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
+        guard !UITesting.unitTests else { return }
         defer { applyLaunchArguments() }
         // UI tests: their own throwaway collection, never remembered as the one to open next time.
         if let url = UITesting.collection {
@@ -167,7 +220,12 @@ final class Library {
 
     /// `remember`: open this one again at the next launch.
     func open(_ url: URL, remember: Bool = true) {
-        SharedCollection.shareMachineID()
+        guard busy == nil else {
+            errorMessage = "Wait for the current operation to finish before switching collections."
+            return
+        }
+        guard finishStagedEditing(keepOpen: true) else { return }
+        if !UITesting.active { SharedCollection.shareMachineID() }
         do {
             let c = try Collection.openOrCreate(at: url)
             if c.deviceName == ProcessInfo.processInfo.hostName {
@@ -182,6 +240,13 @@ final class Library {
             detailStack = []
             openStaged = nil
             stagingSelecting = false
+            stagingEditor = nil
+            stagedItems = []
+            committing.removeAll()
+            busy = nil
+            lastUndoLabel = nil
+            notice = nil
+            noticeAction = nil
             compositeEditor = nil
             editTarget = nil
             failedPreviews.removeAll()
@@ -206,9 +271,10 @@ final class Library {
         let analyzer = analyzer
         Task {
             let n = await MediaLoader.run { (try? staging.fillMediaSizes()) ?? 0 }
+            guard collection === c else { return }
             if n > 0 { reloadStaging() }
             let m = await MediaLoader.run { (try? c.fillMissingMediaSizes(analyzer: analyzer)) ?? 0 }
-            if m > 0 { aspectCache = [:]; runSearch(reset: true) }
+            if collection === c, m > 0 { aspectCache = [:]; runSearch(reset: true) }
         }
     }
 
@@ -291,6 +357,7 @@ final class Library {
 
     /// Tap on a tag anywhere → gallery filtered by that tag.
     func search(tag name: String) {
+        guard finishStagedEditing() else { return }
         detailStack = []
         openStaged = nil
         section = .gallery
@@ -301,6 +368,7 @@ final class Library {
     var typedQuery: String {
         get { query }
         set {
+            guard finishStagedEditing() else { return }
             query = newValue
             if section != .gallery || !detailStack.isEmpty || openStaged != nil { section = .gallery; detailStack = []; openStaged = nil }
         }
@@ -308,6 +376,7 @@ final class Library {
 
     /// Top-nav navigation: switch section, pop any pushed detail page.
     func go(_ s: Section) {
+        guard finishStagedEditing() else { return }
         detailStack = []
         openStaged = nil
         section = s
@@ -447,13 +516,16 @@ final class Library {
         do { try collection?.tags.setKind(tag, kind); reloadTags() } catch { errorMessage = "\(error)" }
     }
 
-    func delete(_ id: MemeID) {
+    @discardableResult
+    func delete(_ id: MemeID) -> Bool {
+        guard let collection else { return false }
         do {
-            lastUndoLabel = try collection?.deleteMeme(id)
+            lastUndoLabel = try collection.deleteMeme(id)
             results.removeAll { $0.id == id }
             if selection == id { selection = nil }
             refreshUndo()
-        } catch { errorMessage = "\(error)" }
+            return true
+        } catch { errorMessage = "\(error)"; return false }
     }
 
     func addRelation(_ r: Relation) {
@@ -553,10 +625,10 @@ final class Library {
     }
 
     func restoreUndoEntry(_ entryID: Int64) {
-        do { try collection?.undo.restoreEntry(entryID); reloadAll(); refreshUndo() } catch { errorMessage = "\(error)" }
+        do { try collection?.undo.restoreEntry(entryID); dismissUndo(); reloadAll(); refreshUndo() } catch { errorMessage = "\(error)" }
     }
     func restoreUndoBatch(_ batchID: Int64) {
-        do { try collection?.undo.undo(batchID); reloadAll(); refreshUndo() } catch { errorMessage = "\(error)" }
+        do { try collection?.undo.undo(batchID); dismissUndo(); reloadAll(); refreshUndo() } catch { errorMessage = "\(error)" }
     }
 
     /// Pausing keeps the queue: resuming carries on with the same tweets.
@@ -587,7 +659,8 @@ final class Library {
     func popDetail() { if !detailStack.isEmpty || openStaged != nil { popToken += 1 } }
     /// Remove the top detail immediately (called by the navigator at the end of its animation).
     func popDetailImmediate() {
-        if !detailStack.isEmpty { detailStack.removeLast() } else { openStaged = nil }
+        if !detailStack.isEmpty { detailStack.removeLast() }
+        else if finishStagedEditing() { openStaged = nil }
     }
     func undoLast() {
         do { _ = try collection?.undoLast(); lastUndoLabel = nil; refreshUndo(); reloadAll() } catch { errorMessage = "\(error)" }
@@ -611,34 +684,67 @@ final class Library {
 
     // MARK: - Bulk staging actions (undoable)
 
-    func commitAllClean() {
-        guard let c = collection else { return }
-        let clean = stagedItems.filter { duplicates(of: $0).isEmpty }
-        guard !clean.isEmpty else { return }
-        let converting = clean.filter(\.willConvert).count
-        busy = converting > 0 ? "Converting \(converting) file\(converting == 1 ? "" : "s")…" : "Committing…"
+    func commitAllClean() { commitBatch(shownStaged, skipDuplicates: true) }
+    func commitSelected() { commitBatch(selectedStaged, skipDuplicates: false) }
+
+    private func commitBatch(_ items: [StagedItem], skipDuplicates: Bool) {
+        guard let c = collection, let staging, !items.isEmpty, activeTask == nil, busy == nil else { return }
+        busy = skipDuplicates ? "Checking for duplicates…" : "Committing…"
         busyCancellable = true
-        let analyzer = analyzer, total = clean.count
+        lastUndoLabel = nil
+        let analyzer = analyzer
         activeTask = Task.detached {
-            let result = Result {
-                try c.commitStaged(clean, analyzer: analyzer, onProgress: { n in
-                    if n % 10 == 0 || n == total { Task { @MainActor in self.busy = "Committing \(n) of \(total)…" } }
+            let result = Result { () -> String? in
+                let clean = try skipDuplicates ? items.filter {
+                    try Task.checkCancellation()
+                    return try staging.duplicates(of: $0).isEmpty
+                } : items
+                guard !clean.isEmpty else { return nil }
+                let total = clean.count
+                var done = 0
+                let label = try c.commitStaged(clean, analyzer: analyzer, onProgress: { n in
+                    done = n
+                    if n == 1 || n % 10 == 0 {
+                        Task { @MainActor in
+                            if self.collection === c, self.busyCancellable, self.activeTask?.isCancelled == false {
+                                self.busy = "Committing \(n) of \(total)…"
+                            }
+                        }
+                    }
                 }, isCancelled: { Task.isCancelled })
+                return done > 0 ? label : nil
             }
             await MainActor.run {
                 self.busy = nil; self.busyCancellable = false; self.activeTask = nil
+                guard self.collection === c else { return }
                 switch result {
-                case .success(let label): self.lastUndoLabel = label
+                case .success(let label?):
+                    self.lastUndoLabel = label
+                    if !Task.isCancelled { self.stagingSelecting = false }
+                case .success(nil) where !Task.isCancelled:
+                    self.notice = "All matches have possible duplicates. Nothing was committed."
+                    self.noticeAction = nil
+                case .success(nil), .failure(is CancellationError): break
                 case .failure(let e): self.errorMessage = "\(e)"
                 }
-                self.reloadStaging(); self.runSearch(reset: true); self.reloadTags(); self.refreshUndo()
+                self.reloadAll(); self.refreshUndo()
             }
         }
     }
-    func discardAllStaged() {
-        guard let c = collection, !stagedItems.isEmpty else { return }
-        do { lastUndoLabel = try c.discardStaged(stagedItems); reloadStaging(); refreshUndo() }
-        catch { errorMessage = "\(error)" }
+
+    func discardAllStaged() { discard(shownStaged) }
+    func discardSelected() {
+        if discard(selectedStaged) { stagingSelecting = false }
+    }
+
+    @discardableResult
+    private func discard(_ items: [StagedItem]) -> Bool {
+        guard let c = collection, !items.isEmpty else { return false }
+        do {
+            lastUndoLabel = try c.discardStaged(items)
+            reloadStaging(); refreshUndo()
+            return true
+        } catch { errorMessage = "\(error)"; return false }
     }
     func deleteAllTweets() {
         guard let c = collection else { return }
@@ -701,11 +807,44 @@ final class Library {
 
     // MARK: - Staging
 
+    func toggleStagedRow(_ item: StagedItem) {
+        let close = stagingEditor?.id == item.id
+        if finishStagedEditing(), !close { stagingEditor = StagingEditor(item) }
+    }
+
+    @discardableResult
+    func saveStagedEditor(_ item: StagedItem) -> StagedItem? {
+        guard let editor = stagingEditor, editor.id == item.id else { return item }
+        guard let collection, let staging else { return nil }
+        do {
+            let edited = try collection.db.transaction {
+                guard let current = try staging.get(item.id) else { throw CollectionError("The draft is no longer available.") }
+                let updated = try editor.applying(to: current)
+                if updated != current, try !staging.update(updated) { throw CollectionError("Could not save this draft.") }
+                return updated
+            }
+            editor.refresh(edited)
+            if edited != item { reloadStaging() }
+            return edited
+        } catch { errorMessage = "\(error)"; return nil }
+    }
+
+    @discardableResult
+    func finishStagedEditing(keepOpen: Bool = false) -> Bool {
+        guard let editor = stagingEditor else { return true }
+        if let item = stagedItems.first(where: { $0.id == editor.id }), saveStagedEditor(item) == nil { return false }
+        if !keepOpen { stagingEditor = nil }
+        return true
+    }
+
     func reloadStaging() {
-        stagedItems = ((try? staging?.list()) ?? []).filter { !committing.contains($0.id) }
+        do { stagedItems = try (staging?.list() ?? []).filter { !committing.contains($0.id) } }
+        catch { errorMessage = "\(error)"; return }
+        pruneStagingSelection()
         extrasCache = [:]
         stagingVersion += 1
         if let id = openStaged, !stagedItems.contains(where: { $0.id == id }) { openStaged = nil }
+        if let id = stagingEditor?.id, !stagedItems.contains(where: { $0.id == id }) { stagingEditor = nil }
         refreshWayback()
     }
 
@@ -778,12 +917,14 @@ final class Library {
 
     /// Commits in the background; the item leaves the list at once, so reviewing never waits on a commit.
     func commit(_ item: StagedItem) {
-        guard let staging else { return }
-        committing.insert(item.id)
+        guard let staging, committing.insert(item.id).inserted else { return }
         stagedItems.removeAll { $0.id == item.id }
+        if stagingEditor?.id == item.id { stagingEditor = nil }
+        pruneStagingSelection()
         if item.willConvert { busy = "Converting \(item.formatLabel) → \(item.popularTarget?.label ?? "")…" }
         Task {
             let result = await MediaLoader.run { Result { try staging.commit(item.id) } }
+            guard self.staging === staging else { return }
             committing.remove(item.id)
             if item.willConvert { busy = nil }
             if case .failure(let e) = result { errorMessage = "\(e)" }
@@ -947,9 +1088,7 @@ final class Library {
         }
     }
 
-    func discard(_ item: StagedItem) {
-        do { lastUndoLabel = try collection?.discardStaged([item]); reloadStaging(); refreshUndo() } catch { errorMessage = "\(error)" }
-    }
+    func discard(_ item: StagedItem) { discard([item]) }
 
     /// What Staging shows now: the chosen kind, matching the filter words, in list order.
     var shownStaged: [StagedItem] {
@@ -960,12 +1099,13 @@ final class Library {
         return items
     }
 
-    /// Words to find in the text, the file name or the tweet's author (all of them, any case).
+    /// Words to find in the text, tags, file name or tweet author (all of them, any case).
     nonisolated static func matching(_ items: [StagedItem], _ filter: String) -> [StagedItem] {
-        let words = filter.lowercased().split(separator: " ").map(String.init)
+        let words = filter.lowercased().split(whereSeparator: \.isWhitespace).map(String.init)
         guard !words.isEmpty else { return items }
         return items.filter { i in
             var hay = [i.textVerbatim, i.textExact, i.originalName, i.context].compactMap { $0 }.joined(separator: " ")
+            hay += " " + (i.userTags + i.suggestedTags).joined(separator: " ")
             if case .tweet(let p) = i.payload { hay += " @\(p.handle) \(p.authorName)" }
             hay = hay.lowercased()
             return words.allSatisfy { hay.contains($0) }
@@ -981,12 +1121,14 @@ final class Library {
 
     /// Commit or discard the open item and go straight on to the next one (or back to the grid at the end).
     func commitAndAdvance(_ item: StagedItem) {
+        guard openStaged == item.id, detailStack.isEmpty else { return }
         openStaged = (stagedNeighbor(of: item.id, 1) ?? stagedNeighbor(of: item.id, -1))?.id
         commit(item)
     }
     func discardAndAdvance(_ item: StagedItem) {
-        openStaged = (stagedNeighbor(of: item.id, 1) ?? stagedNeighbor(of: item.id, -1))?.id
-        discard(item)
+        guard openStaged == item.id, detailStack.isEmpty else { return }
+        let next = (stagedNeighbor(of: item.id, 1) ?? stagedNeighbor(of: item.id, -1))?.id
+        if discard([item]) { openStaged = next }
     }
 
     // MARK: - Duplicates

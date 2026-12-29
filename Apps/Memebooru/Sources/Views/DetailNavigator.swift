@@ -26,10 +26,15 @@ struct DetailNavigator<Base: View>: View {
     var body: some View {
         ZStack(alignment: .leading) {
             base
+                .disabled(open)
+                .accessibilityHidden(open)
 
             // A staged item's page sits under any post opened from it (e.g. a duplicate's).
-            if let staged = library.openStaged, let item = library.stagedItems.first(where: { $0.id == staged }) {
-                StagedDetailView(item: item).id(staged)
+            if let staged = library.openStaged, let editor = library.stagingEditor,
+               let item = library.stagedItems.first(where: { $0.id == staged }) {
+                StagedDetailView(item: item, editor: editor).id(staged)
+                    .disabled(!stack.isEmpty)
+                    .accessibilityHidden(!stack.isEmpty)
                     .background(Theme.background)
                     .zIndex(0.5)
             }
@@ -37,6 +42,8 @@ struct DetailNavigator<Base: View>: View {
             ForEach(Array(stack.enumerated()), id: \.offset) { i, id in
                 if let meme = library.meme(id) {
                     MemeDetailView(meme: meme, tags: library.tags(of: id)).id(id)
+                        .disabled(i != stack.count - 1)
+                        .accessibilityHidden(i != stack.count - 1)
                         .background(Theme.background)
                         .zIndex(Double(i + 1))
                 }

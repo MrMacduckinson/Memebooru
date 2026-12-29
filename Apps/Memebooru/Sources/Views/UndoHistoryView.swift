@@ -16,6 +16,7 @@ struct UndoHistoryView: View {
             }
             ForEach(library.undoBatches) { batch in
                 UndoBatchRow(batch: batch)
+                    .disabled(library.busy != nil)
             }
         }
     }
@@ -60,9 +61,9 @@ private struct UndoBatchRow: View {
             }
             Spacer()
             if batch.undone {
-                Text("restored").zfont(12).foregroundStyle(Theme.meta)
+                Text(batch.kind == "commit" ? "undone" : "restored").zfont(12).foregroundStyle(Theme.meta)
             } else {
-                GlassButton(title: "Restore all", symbol: "arrow.uturn.backward") {
+                GlassButton(title: batch.kind == "commit" ? "Undo commit" : "Restore all", symbol: "arrow.uturn.backward") {
                     library.restoreUndoBatch(batch.id); reload()
                 }
             }
@@ -92,9 +93,11 @@ private struct UndoBatchRow: View {
             Text(name(item)).zfont(11).foregroundStyle(Theme.text).lineLimit(1).frame(width: side, alignment: .leading)
 
             if item.entry.undone {
-                Text("restored").zfont(11).foregroundStyle(Theme.meta)
+                Text(item.entry.op == "create_meme" ? "undone" : "restored").zfont(11).foregroundStyle(Theme.meta)
             } else {
-                LinkText(text: "Restore", size: 11, weight: .bold) { library.restoreUndoEntry(item.entry.id); reload() }
+                LinkText(text: item.entry.op == "create_meme" ? "Undo" : "Restore", size: 11, weight: .bold) {
+                    library.restoreUndoEntry(item.entry.id); reload()
+                }
             }
         }
     }

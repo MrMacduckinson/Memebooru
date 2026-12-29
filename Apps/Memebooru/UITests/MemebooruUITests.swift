@@ -17,10 +17,11 @@ final class MemebooruUITests: XCTestCase {
         seeded?.remove()
     }
 
-    private func launch(_ collection: SeededCollection) {
+    private func launch(_ collection: SeededCollection, width: Int = 1280) {
         seeded = collection
         app = XCUIApplication()
         app.launchArguments = ["-uiTestCollection", collection.url.path,
+                               "-uiTestWidth", String(width),
                                "-ApplePersistenceIgnoreState", "YES"]   // no restored windows from an earlier run
         app.launch()
         XCTAssertTrue(app.windows.firstMatch.waitForExistence(timeout: 20), "the window never appeared")
@@ -61,6 +62,7 @@ final class MemebooruUITests: XCTestCase {
     }
 
     private func goToStaging() {
+        if !el("nav.Staging").exists { app.buttons["Toggle sidebar"].firstMatch.click() }
         el("nav.Staging").click()
         waitText("pageTitle", "Staging")
     }
@@ -147,10 +149,128 @@ final class MemebooruUITests: XCTestCase {
         type(" nothing-like-this", into: field)
         waitText("emptyState", "Nothing matches")
         XCTAssertEqual(stagedCells.count, 0)
+        waitText("pageSubtitle", "0 of 5")
+        XCTAssertFalse(el("staging.clean").isEnabled)
+        XCTAssertFalse(el("staging.discard").isEnabled)
 
         type("", into: field, replacing: true)
         wait("everything back") { stagedCells.count == 5 }
     }
+
+    func testBatchTagsAndSelectionFollowVisibleResults() throws {
+        launch(try .standard())
+        goToStaging()
+        el("kindTab.image").click()
+        el("staging.select").click()
+        el("selection.all").click()
+        waitText("selection.count", "3 selected")
+        type("frog", into: el("stagingFilter"))
+        waitText("selection.count", "1 selected")
+        el("staging.clear").click()
+        waitText("selection.count", "1 selected")
+        el("selection.tags").click()
+        let tags = el("selection.tagField")
+        XCTAssertTrue(tags.waitForExistence(timeout: 3))
+        type("pond green", into: tags)
+        el("selection.apply").click()
+        waitGone(tags, "batch tags saved")
+        el("staging.select").click()
+        el("kindTab.all").click()
+        type("green pond", into: el("stagingFilter"))
+        waitText("pageSubtitle", "1 of 5")
+        XCTAssertEqual(stagedCells.count, 1)
+        XCTAssertTrue(stagedCell("frog-gamma").exists)
+    }
+
+    func testCommitCleanConfirmsOnlyShownItemsAndHistoryCanUndo() throws {
+        launch(try SeededCollection.make { s in
+            try s.picture("keep", pattern: 1)
+            try s.text("publish")
+        })
+        goToStaging()
+        el("kindTab.text").click()
+        el("staging.clean").click()
+        let confirm = app.windows.buttons["Add to Posts"].firstMatch
+        XCTAssertTrue(confirm.waitForExistence(timeout: 4))
+        confirm.click()
+        waitText("pageSubtitle", "0 of 1")
+        el("kindTab.all").click()
+        XCTAssertTrue(stagedCell("keep").exists)
+        el("nav.Posts").click()
+        wait("one committed post") { postCells.count == 1 }
+        el("nav.History").click()
+        let undo = app.buttons["Undo commit"].firstMatch
+        XCTAssertTrue(undo.waitForExistence(timeout: 4))
+        undo.click()
+        waitGone(undo, "commit undone")
+        el("nav.Posts").click()
+        waitText("pageTitle", "Posts")
+        XCTAssertEqual(postCells.count, 0)
+        goToStaging()
+        waitText("pageSubtitle", "1 pending")
+    }
+
+    func testDiscardShownCanBeCancelledAndUndoneAcrossKinds() throws {
+        launch(try SeededCollection.make { s in
+            try s.picture("keep", pattern: 1)
+            try s.text("drop")
+        })
+        goToStaging()
+        el("kindTab.text").click()
+        waitText("pageSubtitle", "1 of 2")
+        el("staging.discard").click()
+        let cancel = app.windows.buttons["Cancel"].firstMatch
+        XCTAssertTrue(cancel.waitForExistence(timeout: 4))
+        cancel.click()
+        waitText("pageSubtitle", "1 of 2")
+        el("staging.discard").click()
+        let confirm = app.windows.buttons["Discard"].firstMatch
+        XCTAssertTrue(confirm.waitForExistence(timeout: 4))
+        confirm.click()
+        waitText("pageSubtitle", "0 of 1")
+        el("kindTab.all").click()
+        waitText("pageSubtitle", "1 pending")
+        XCTAssertTrue(stagedCell("keep").exists)
+        el("undoButton").click()
+        waitText("pageSubtitle", "2 pending")
+        XCTAssertTrue(stagedCell("drop").exists)
+    }
+
+    func testListEditsPersistWhenSwitchingBackToGrid() throws {
+        launch(try SeededCollection.make { s in
+            try s.picture("sample", pattern: 2)
+            try s.picture("other", pattern: 1)
+        })
+        goToStaging()
+        el("layout.list").click()
+        el("row.edit").click()
+        let tags = app.textFields.matching(identifier: "row.tags").firstMatch
+        XCTAssertTrue(tags.waitForExistence(timeout: 3))
+        type("sunny", into: tags)
+        el("layout.grid").click()
+        type("sunny", into: el("stagingFilter"))
+        waitText("pageSubtitle", "1 of 2")
+        XCTAssertTrue(stagedCell("sample").exists)
+    }
+
+    func testCompactStagingKeepsRowActionsInsideWindow() throws {
+        launch(try SeededCollection.make { s in
+            try s.picture(String(repeating: "very-long-name-", count: 10), pattern: 1)
+            try s.text("second")
+        }, width: 480)
+        goToStaging()
+        el("layout.list").click()
+        el("row.edit").click()
+        XCTAssertTrue(el("row.save").waitForExistence(timeout: 3))
+        let window = app.windows.firstMatch.frame
+        XCTAssertLessThanOrEqual(window.width, 500)
+        let commit = el("row.commit").frame, discard = el("row.discard").frame
+        for rect in [el("row.edit").frame, commit, discard, el("stagingFilter").frame] {
+            XCTAssertTrue(window.contains(rect) && rect.width > 0, "\(rect) outside \(window)")
+        }
+        XCTAssertLessThan(commit.maxX, discard.minX)
+    }
+
 
     /// Open → ⌘→ / ⌘← → ⌘↩ commits and opens the next → ⌘⌫ discards, Undo restores → back to the grid →
     /// the committed picture is a post → its page opens.
