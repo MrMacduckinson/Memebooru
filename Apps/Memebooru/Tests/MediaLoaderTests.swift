@@ -97,6 +97,23 @@ private final class Counter: @unchecked Sendable {
         #expect(images == n)
     }
 
+    @Test func pausedVideoUsesFrameZeroAndNeverAnotherFilesPoster() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).mp4")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try await Self.writeTestVideo(to: url)
+        let loader = MediaLoader()
+        await loader.prepareFirstFrame(url, sha: "clip")
+        let frame = try #require(loader.firstFrame("clip"))
+        let pixel = try #require(CGContext(data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 1,
+                                          space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue))
+        pixel.draw(frame, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+        let gray = try #require(pixel.data).load(as: UInt8.self)
+        #expect(gray < 6)   // At 10% the gallery poster is already at 24.
+        #expect(loader.firstFrame("other") == nil)
+        loader.forgetAll()
+        #expect(loader.firstFrame("clip") == nil)
+    }
+
     /// A 2-second 320×240 H.264 MP4 (20 frames of changing grey).
     nonisolated private static func writeTestVideo(to url: URL) async throws {
         let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)

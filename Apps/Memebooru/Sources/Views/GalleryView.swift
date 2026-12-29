@@ -53,42 +53,6 @@ struct GalleryGrid<Content: View>: View {
     }
 }
 
-struct GalleryCaption: View {
-    @Environment(\.compactLayout) private var compact
-    let title: String
-    let kind: MemeKind
-    let width: Int?
-    let height: Int?
-    let hover: Bool
-    let open: () -> Void
-    let filter: () -> Void
-
-    var body: some View {
-        VStack(spacing: 0) {
-            Button(action: open) {
-                Text(title).zfont(12, .bold).lineLimit(1).underline(hover)
-                    .foregroundStyle(hover ? Theme.linkHover : Theme.link)
-                    .frame(minHeight: 20)
-            }
-            Button(action: filter) {
-                if let width, let height, width > 0, height > 0 {
-                    let resolution = "\(width) × \(height)"
-                    ViewThatFits(in: .horizontal) {
-                        Text("\(kind.categoryName) · \(resolution)")
-                        Text(resolution)
-                    }
-                } else {
-                    Text(kind.categoryName)
-                }
-            }
-            .zfont(compact ? 10 : 12).lineLimit(1).foregroundStyle(Theme.green)
-            .help("Show \(kind.categoryName)").frame(minHeight: 16)
-        }
-        .buttonStyle(.plain).linkPointer()
-        .padding(.top, compact ? Space.xs : Space.s)
-    }
-}
-
 struct GalleryCell: View {
     @Environment(Library.self) private var library
     let meme: Meme
@@ -96,23 +60,19 @@ struct GalleryCell: View {
     @State private var hovered = false
 
     var body: some View {
-        let asset = library.primaryAsset(of: meme.id)
-        let title = title(asset)
-        VStack(spacing: 0) {
-            Button { library.openDetail(meme.id) } label: {
-                ThumbCell(meme: meme, size: fitted(in: box), hover: hovered)
-                    .frame(width: box.width, height: box.height)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain).linkPointer()
-            .accessibilityIdentifier("postCell")
-            .accessibilityLabel(title)
-            .contextMenu { Button("Delete", role: .destructive) { library.delete(meme.id) } }
-
-            GalleryCaption(title: title, kind: meme.kind, width: asset?.width, height: asset?.height, hover: hovered,
-                           open: { library.openDetail(meme.id) }, filter: { library.search(tag: meme.kind.kindTag) })
+        Button { library.openDetail(meme.id) } label: {
+            ThumbCell(meme: meme, size: fitted(in: box), hover: hovered)
+                .frame(width: box.width, height: box.height)
+                .contentShape(Rectangle())
         }
-        .frame(width: box.width)
+        .buttonStyle(.plain).linkPointer()
+        .accessibilityIdentifier("postCell")
+        .accessibilityLabel(title)
+        .accessibilityValue(meme.kind.categoryName)
+        .contextMenu {
+            Button("Show \(meme.kind.categoryName)") { library.search(tag: meme.kind.kindTag) }
+            Button("Delete", role: .destructive) { library.delete(meme.id) }
+        }
         .onHover { hovered = $0 }
     }
 
@@ -126,7 +86,7 @@ struct GalleryCell: View {
     }
 
     /// Posts have no titles, so borrow the most telling thing they do have.
-    private func title(_ asset: Asset?) -> String {
+    private var title: String {
         switch meme.kind {
         case .tweet:
             if case .tweet(let p) = meme.payload, !p.handle.isEmpty { return "@" + p.handle }
@@ -134,7 +94,7 @@ struct GalleryCell: View {
         }
         let general = library.tags(of: meme.id).filter { $0.kind == .normal }.prefix(3).map(\.name)
         if !general.isEmpty { return general.joined(separator: " ") }
-        if let n = asset?.originalName { return (n as NSString).deletingPathExtension }
+        if let n = library.primaryAsset(of: meme.id)?.originalName { return (n as NSString).deletingPathExtension }
         return meme.kind.categoryName
     }
 }

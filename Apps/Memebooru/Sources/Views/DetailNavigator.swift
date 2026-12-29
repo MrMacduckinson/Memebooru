@@ -28,16 +28,18 @@ struct DetailNavigator<Base: View>: View {
             base
 
             // A staged item's page sits under any post opened from it (e.g. a duplicate's).
-            if let staged = library.openStaged {
-                StagedDetailView(id: staged).id(staged)
+            if let staged = library.openStaged, let item = library.stagedItems.first(where: { $0.id == staged }) {
+                StagedDetailView(item: item).id(staged)
                     .background(Theme.background)
                     .zIndex(0.5)
             }
 
             ForEach(Array(stack.enumerated()), id: \.offset) { i, id in
-                MemeDetailView(id: id)
-                    .background(Theme.background)
-                    .zIndex(Double(i + 1))
+                if let meme = library.meme(id) {
+                    MemeDetailView(meme: meme, tags: library.tags(of: id)).id(id)
+                        .background(Theme.background)
+                        .zIndex(Double(i + 1))
+                }
             }
 
             if swiping, open { chip.zIndex(1000) }

@@ -1,4 +1,5 @@
 import Foundation
+import AVFoundation
 import ImageIO
 import SwiftUI
 
@@ -12,6 +13,7 @@ import SwiftUI
 @MainActor
 final class MediaLoader {
     private let cache = NSCache<NSString, PlatformImage>()
+    private let firstFrames = NSCache<NSString, CGImage>()
     private var failed: [String: Int] = [:]
     private var jobs: [String: Job] = [:]
 
@@ -28,13 +30,30 @@ final class MediaLoader {
         var operation: Operation?
     }
 
-    init() { cache.countLimit = 1500 }
+    init() {
+        cache.countLimit = 1500
+        firstFrames.countLimit = 4
+    }
 
     /// Already made: no waiting, no flash when a view comes back on screen.
     func cached(_ key: String) -> PlatformImage? { cache.object(forKey: key as NSString) }
 
     func store(_ image: PlatformImage, for key: String) { cache.setObject(image, forKey: key as NSString) }
-    func forgetAll() { cache.removeAllObjects(); failed = [:] }
+    func forgetAll() { cache.removeAllObjects(); firstFrames.removeAllObjects(); failed = [:] }
+
+    func firstFrame(_ sha: String) -> CGImage? { firstFrames.object(forKey: sha as NSString) }
+
+    /// The gallery samples 10% into a video. A paused player needs the frame at zero instead.
+    func prepareFirstFrame(_ url: URL, sha: String) async {
+        guard firstFrame(sha) == nil, !Task.isCancelled else { return }
+        let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: 1280, height: 1280)
+        generator.requestedTimeToleranceBefore = .zero
+        generator.requestedTimeToleranceAfter = .zero
+        guard let frame = try? await generator.image(at: .zero).image, !Task.isCancelled else { return }
+        firstFrames.setObject(frame, forKey: sha as NSString)
+    }
 
     /// The picture for `key`, made by `make` (on the media pool) if it isn't cached. Requests for the
     /// same key share one job. A failed key is retried once, then left alone (nil).

@@ -53,12 +53,6 @@ struct HoverVideo: View {
                 BarePlayerView(player: player, fill: true).allowsHitTesting(false).opacity(hovering ? 1 : 0)
             }
         }
-        .overlay(alignment: .bottomLeading) {
-            if !hovering {
-                Image(systemName: "play.fill").font(.system(size: 10, weight: .bold)).foregroundStyle(.white)
-                    .padding(5).background(Theme.menu.opacity(0.75), in: Circle()).padding(Space.s)
-            }
-        }
         .onHover { h in
             hovering = h
             if h { start() } else { player?.pause() }

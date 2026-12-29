@@ -69,6 +69,7 @@ struct EmptyState: View {
 /// and we draw our own play button + scrubber + timecodes on top — so nothing looks like a macOS control.
 struct MediaPlayer: View {
     let url: URL
+    var firstFrame: CGImage?
     var isAudio = false
     /// Start playing on appear (tweet videos, as on x.com).
     var autoplay = false
@@ -97,6 +98,11 @@ struct MediaPlayer: View {
             } else {
                 ZStack(alignment: .bottom) {
                     BarePlayerView(player: player)
+                        .background {
+                            if let firstFrame {
+                                Image(decorative: firstFrame, scale: 1).resizable().scaledToFit()
+                            }
+                        }
                     transport
                         .padding(.horizontal, Space.m).padding(.vertical, Space.s)
                         .background(Theme.menu.opacity(0.85))

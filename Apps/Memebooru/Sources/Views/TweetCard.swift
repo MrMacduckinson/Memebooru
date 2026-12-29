@@ -348,13 +348,6 @@ struct LoopingVideo: View {
     }
 }
 
-/// Video/audio with our own custom transport controls (see MediaPlayer). Kept as `StablePlayer` for call sites.
-struct StablePlayer: View {
-    let url: URL
-    var isAudio = false
-    var body: some View { MediaPlayer(url: url, isAudio: isAudio) }
-}
-
 #if os(macOS)
 typealias PlatformViewRepresentable = NSViewRepresentable
 #else

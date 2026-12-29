@@ -17,13 +17,6 @@ struct ThumbCell: View {
         content
             .frame(width: size.width, height: size.height)
             .clipped()
-            .overlay(alignment: .topTrailing) {
-                if meme.kind == .gif {
-                    Text("GIF").font(.system(size: 8, weight: .heavy)).foregroundStyle(.white)
-                        .padding(.horizontal, 3).padding(.vertical, 1)
-                        .background(Theme.menu.opacity(0.8), in: RoundedRectangle(cornerRadius: 2)).padding(Space.xs)
-                }
-            }
             .thumbShadow(hover: hover)
             .task(id: meme.id) {
                 if meme.kind == .image || meme.kind == .video, image == nil { image = await library.loadThumbnail(meme) }

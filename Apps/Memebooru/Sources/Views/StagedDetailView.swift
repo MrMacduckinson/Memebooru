@@ -11,25 +11,21 @@ struct StagedGalleryCell: View {
     @State private var hovered = false
 
     var body: some View {
-        VStack(spacing: 0) {
-            Button { open() } label: {
-                StagedArt(item: item, size: StagedArt.fitted(item, in: box, library: library), hover: hovered)
-                    .frame(width: box.width, height: box.height)
-                    .contentShape(Rectangle())
-                    .overlay(alignment: .topLeading) { if library.stagingSelecting { check } }
-            }
-            .buttonStyle(.plain).linkPointer()
-            .accessibilityIdentifier("stagedCell")
-            .accessibilityLabel(item.reviewTitle)
-            .contextMenu {
-                Button(item.willConvert && library.canConvert ? "Convert & commit" : "Commit") { library.commit(item) }
-                Button("Discard", role: .destructive) { library.discard(item) }
-            }
-
-            GalleryCaption(title: item.reviewTitle, kind: item.kind, width: item.info.width, height: item.info.height,
-                           hover: hovered, open: open, filter: { library.stagingKind = item.kind })
+        Button { open() } label: {
+            StagedArt(item: item, size: StagedArt.fitted(item, in: box, library: library), hover: hovered)
+                .frame(width: box.width, height: box.height)
+                .contentShape(Rectangle())
+                .overlay(alignment: .topLeading) { if library.stagingSelecting { check } }
         }
-        .frame(width: box.width)
+        .buttonStyle(.plain).linkPointer()
+        .accessibilityIdentifier("stagedCell")
+        .accessibilityLabel(item.reviewTitle)
+        .accessibilityValue(item.kind.categoryName)
+        .contextMenu {
+            Button("Show \(item.kind.categoryName)") { library.stagingKind = item.kind }
+            Button(item.willConvert && library.canConvert ? "Convert & commit" : "Commit") { library.commit(item) }
+            Button("Discard", role: .destructive) { library.discard(item) }
+        }
         .onHover { hovered = $0 }
     }
 }
@@ -69,13 +65,6 @@ struct StagedArt: View {
         content
             .frame(width: size.width, height: size.height)
             .clipped()
-            .overlay(alignment: .topTrailing) {
-                if item.kind == .gif {
-                    Text("GIF").font(.system(size: 8, weight: .heavy)).foregroundStyle(.white)
-                        .padding(.horizontal, 3).padding(.vertical, 1)
-                        .background(Theme.menu.opacity(0.8), in: RoundedRectangle(cornerRadius: 2)).padding(Space.xs)
-                }
-            }
             .thumbShadow(hover: hover)
     }
 
@@ -179,54 +168,54 @@ extension Library {
 
 // MARK: - Page
 
-/// A staged item on its own page, laid out like a post's: the item itself, its text and tags to edit on
-/// the left; Commit, Discard, the previous / next item and the file's details on the right.
 /// Committing or discarding goes straight on to the next item, so a long import is reviewed in one pass.
 struct StagedDetailView: View {
     @Environment(Library.self) private var library
     @Environment(\.zoom) private var zoom
-    let id: String
-    @State private var userTags = ""
-    @State private var metaTags = ""
-    @State private var textExact = ""
-    @State private var textVerbatim = ""
-    @State private var context = ""
-    @State private var showFields = false
-    @State private var showThread = true
+    let item: StagedItem
+    @State private var userTags: String
+    @State private var metaTags: String
+    @State private var textExact: String
+    @State private var textVerbatim: String
+    @State private var context: String
+
+    init(item: StagedItem) {
+        self.item = item
+        _userTags = State(initialValue: item.userTags.joined(separator: " "))
+        _metaTags = State(initialValue: item.suggestedTags.joined(separator: " "))
+        _textExact = State(initialValue: item.textExact ?? "")
+        _textVerbatim = State(initialValue: item.textVerbatim ?? "")
+        _context = State(initialValue: item.context ?? "")
+    }
 
     var body: some View {
-        if let item = library.stagedItems.first(where: { $0.id == id }) {
-            GeometryReader { geo in
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: Space.l) {
-                            breadcrumb(item)
-                            columns(item, geo)
-                        }
-                        .pageInsets()
+        GeometryReader { geo in
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: Space.l) {
+                        breadcrumb(item)
+                        columns(item, geo)
                     }
-                    // A reply opens on the tweet itself; the thread above is a scroll up (as on x.com).
-                    .task(id: id) {
-                        guard item.kind == .tweet, !library.stagedAncestors(of: item, chain: library.stagedChain(item)).isEmpty else { return }
-                        try? await Task.sleep(for: .milliseconds(30))
-                        proxy.scrollTo(TweetThreadView.focalID, anchor: .top)
-                    }
+                    .pageInsets()
+                }
+                // A reply opens on the tweet itself; the thread above is a scroll up (as on x.com).
+                .task(id: item.id) {
+                    guard item.kind == .tweet, !library.stagedAncestors(of: item, chain: library.stagedChain(item)).isEmpty else { return }
+                    try? await Task.sleep(for: .milliseconds(30))
+                    proxy.scrollTo(TweetThreadView.focalID, anchor: .top)
                 }
             }
-            .pageBackground()
-            .task(id: id) { seed(item) }
-            .background { shortcuts(item) }
-        } else {
-            Color.clear.pageBackground()
         }
+        .pageBackground()
+        .background { shortcuts(item) }
     }
 
     private func columns(_ item: StagedItem, _ geo: GeometryProxy) -> some View {
-        let wide = geo.size.width >= 900
+        let wide = geo.size.width >= 760
         let layout = wide ? AnyLayout(HStackLayout(alignment: .top, spacing: Space.xxl))
-                          : AnyLayout(VStackLayout(alignment: .leading, spacing: Space.xl))
-        let main = mainColumn(item, geo)
-        let side = sideColumn(item)
+                          : AnyLayout(VStackLayout(alignment: .leading, spacing: Space.l))
+        let main = mainColumn(item, geo, wide: wide)
+        let side = sideColumn(item, wide: wide)
             .frame(width: wide ? sideWidth : nil)
             .frame(maxWidth: wide ? nil : .infinity, alignment: .leading)
             .metadataPanel()
@@ -234,14 +223,6 @@ struct StagedDetailView: View {
     }
 
     private var sideWidth: CGFloat { Theme.detailSidebarWidth * min(zoom, 1.2) }
-    private var isTextKind: Bool { [.text, .article].contains(library.stagedItems.first { $0.id == id }?.kind) }
-
-    private func seed(_ item: StagedItem) {
-        userTags = item.userTags.joined(separator: " ")
-        metaTags = item.suggestedTags.joined(separator: " ")
-        textExact = item.textExact ?? ""; textVerbatim = item.textVerbatim ?? ""; context = item.context ?? ""
-        showFields = false
-    }
 
     /// The item with this page's edits, saved.
     @discardableResult
@@ -276,52 +257,29 @@ struct StagedDetailView: View {
         }
     }
 
-    private func mainColumn(_ item: StagedItem, _ geo: GeometryProxy) -> some View {
-        VStack(alignment: .leading, spacing: Space.xl) {
-            VStack(alignment: .leading, spacing: Space.m) {
-                stage(item, geo)
+    private func mainColumn(_ item: StagedItem, _ geo: GeometryProxy, wide: Bool) -> some View {
+        VStack(alignment: .leading, spacing: Space.l) {
+            stage(item, geo, wide: wide)
+            titleBlock(item)
+            if wide {
                 if item.compatibility == .uncommon { StagedFormatChoice(item: item) }
                 duplicates(item)
-            }
-            titleBlock(item)
-            VStack(alignment: .leading, spacing: Space.m) { fields(item) }
-            SectionBlock("Tags") {
-                tagField("General", $userTags, "stalin child glasses", Theme.general, item)
-                tagField("Meta", $metaTags, "2022 picture source_unknown", Theme.meta, item)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    @ViewBuilder private func stage(_ item: StagedItem, _ geo: GeometryProxy) -> some View {
+    @ViewBuilder private func stage(_ item: StagedItem, _ geo: GeometryProxy, wide: Bool) -> some View {
         let url = library.stagedFileURL(item)
-        let maxH = min(geo.size.height * 0.68, 760)
+        let maxH = min(geo.size.height * (wide ? 0.68 : 0.42), 760)
         switch item.kind {
         case .tweet:
             StagedThreadView(item: item, maxMediaHeight: max(260, geo.size.height - 300))
-        case .image:
-            Group {
-                if let url, let img = library.displayImage(url) { Image(platform: img).resizable().scaledToFit() }
-                else { StagedArt(item: item, size: CGSize(width: 320, height: 240)) }
+        case .image, .gif, .video:
+            let aspect = item.aspect ?? (item.kind == .video ? 16.0 / 9.0 : 4.0 / 3.0)
+            AspectFitBox(aspect: aspect, maxHeight: maxH) {
+                artwork(item, url: url).thumbShadow()
             }
-            .aspectRatio(item.aspect ?? 4.0 / 3.0, contentMode: .fit)
-            .frame(maxHeight: maxH).thumbShadow().frame(maxWidth: .infinity)
-        case .gif:
-            Group { if let url { AnimatedGif(url: url) } }
-                .aspectRatio(item.aspect ?? 4.0 / 3.0, contentMode: .fit)
-                .frame(maxHeight: maxH).thumbShadow().frame(maxWidth: .infinity)
-        case .video:
-            ZStack {
-                LoadedImage(key: "staged:" + item.sha256, fit: .fit, load: { await $0.loadStagedThumbnail(item) }) { _ in Theme.surfaceSunk }
-                if let url, Library.avPlayable(ext: item.ext, codecs: item.info.codecs) {
-                    MediaPlayer(url: url)
-                } else {
-                    Text("\(item.formatLabel) plays here once it's converted on commit.").zfont(12, .bold).foregroundStyle(Theme.text)
-                        .padding(Space.m).background(RoundedRectangle(cornerRadius: 4).fill(Theme.paper.opacity(0.9)))
-                }
-            }
-            .aspectRatio(item.aspect ?? 16.0 / 9.0, contentMode: .fit)
-            .frame(maxHeight: maxH).thumbShadow().frame(maxWidth: .infinity)
         case .audio:
             if let url { MediaPlayer(url: url, isAudio: true) }
         case .text, .article:
@@ -335,6 +293,26 @@ struct StagedDetailView: View {
                 .overlay(Rectangle().stroke(Theme.border))
                 .thumbShadow()
                 .frame(maxWidth: .infinity)
+        }
+    }
+
+    @ViewBuilder private func artwork(_ item: StagedItem, url: URL?) -> some View {
+        if item.kind == .video {
+            if let url, Library.avPlayable(ext: item.ext, codecs: item.info.codecs) {
+                MediaPlayer(url: url, firstFrame: library.loader.firstFrame(item.sha256)).id(item.sha256)
+            } else {
+                ZStack {
+                    LoadedImage(key: "staged:" + item.sha256, fit: .fit, load: { await $0.loadStagedThumbnail(item) }) { _ in Theme.surfaceSunk }
+                    Text("\(item.formatLabel) plays here once it's converted on commit.").zfont(12, .bold).foregroundStyle(Theme.text)
+                        .padding(Space.m).background(RoundedRectangle(cornerRadius: 4).fill(Theme.paper.opacity(0.9)))
+                }
+            }
+        } else if item.kind == .gif, let url {
+            AnimatedGif(url: url)
+        } else if let url, let img = library.displayImage(url) {
+            Image(platform: img).resizable().scaledToFit()
+        } else {
+            StagedArt(item: item, size: CGSize(width: 320, height: 240))
         }
     }
 
@@ -392,34 +370,20 @@ struct StagedDetailView: View {
         return item.reviewTitle
     }
 
-    private var hasAnyText: Bool { !textExact.isEmpty || (!isTextKind && !textVerbatim.isEmpty) || !context.isEmpty }
-
-    @ViewBuilder private func fields(_ item: StagedItem) -> some View {
-        if hasAnyText || showFields {
-            Field(title: "Text", text: $textExact, lines: 2) { save(item) }
-            if !isTextKind {
-                Field(title: "Verbatim — as written in the meme, typos included", text: $textVerbatim, lines: 2) { save(item) }
-            }
-            Field(title: "Context", text: $context, lines: 3) { save(item) }
-        } else {
-            LinkText(text: isTextKind ? "+ Add context" : "+ Add text or context", size: 12) { showFields = true }
-        }
-    }
-
-    private func tagField(_ title: String, _ line: Binding<String>, _ placeholder: String, _ tint: Color, _ item: StagedItem) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: Space.m) {
-            Text(title).zfont(12).foregroundStyle(Theme.muted).frame(width: 64 * zoom, alignment: .leading)
-            SteadyTextField(text: line, placeholder: placeholder, size: 13, color: tint, onSubmit: { save(item) })
-                .fieldChrome()
-                .frame(maxWidth: Theme.fieldMaxWidth)
-        }
-    }
-
     // MARK: Side column
 
-    private func sideColumn(_ item: StagedItem) -> some View {
-        VStack(alignment: .leading, spacing: Space.xl) {
-            neighbors(item)
+    private func sideColumn(_ item: StagedItem, wide: Bool) -> some View {
+        VStack(alignment: .leading, spacing: Space.l) {
+            if wide { neighbors(item) }
+            SectionBlock("Tags") {
+                TagFields(general: $userTags, meta: $metaTags) { save(item) }
+            }
+            PostNotes(kind: item.kind, text: $textExact, verbatim: $textVerbatim, context: $context) { save(item) }
+            if !wide {
+                if item.compatibility == .uncommon { StagedFormatChoice(item: item) }
+                duplicates(item)
+                neighbors(item)
+            }
             actions(item)
             details(item)
         }
@@ -449,6 +413,12 @@ struct StagedDetailView: View {
                         .frame(width: box.width, height: box.height)
                         .contentShape(Rectangle())
                 }.buttonStyle(.plain).linkPointer()
+                .task(id: other.sha256) {
+                    if other.kind == .video, Library.avPlayable(ext: other.ext, codecs: other.info.codecs),
+                       let url = library.stagedFileURL(other) {
+                        await library.loader.prepareFirstFrame(url, sha: other.sha256)
+                    }
+                }
                 LinkText(text: next ? "Next ›" : "‹ Previous", size: 12, weight: .bold) { go(item, next ? 1 : -1) }
                     .accessibilityIdentifier(next ? "stagedNext" : "stagedPrevious")
             } else {
@@ -523,32 +493,22 @@ struct StagedDetailView: View {
     }
 
     private func details(_ item: StagedItem) -> some View {
-        SectionBlock("Details") {
-            Grid(alignment: .leading, horizontalSpacing: Space.m, verticalSpacing: Space.s) {
-                row("Staged", Date(timeIntervalSince1970: Double(item.addedAt) / 1000).formatted(date: .long, time: .shortened))
-                row("From", item.source)
-                if let n = item.originalName, item.kind != .tweet { row("File", n) }
-                if item.kind != .tweet && item.kind != .text {
-                    row("Format", item.formatLabel + (item.compatibility == .popular ? " (popular)" : " (uncommon)"))
-                    if let e = item.edit { row("Edited", Self.describe(e, kind: item.kind)) }
-                    if let l = item.payload.composite?.layout { row("Combined", "\(library.staging?.parts(item).count ?? 0) pictures, \(l.arrangement.label.lowercased())") }
-                }
-                if let w = item.info.width, let h = item.info.height, w > 0, h > 0 { row("Resolution", "\(w) × \(h)") }
-                if let ms = item.info.durationMs, ms > 0 { row("Duration", Duration.milliseconds(ms).formatted(.time(pattern: .minuteSecond))) }
-                if item.kind != .tweet { row("File size", ByteCountFormatter.string(fromByteCount: item.bytes, countStyle: .file)) }
-                if case .tweet(let p) = item.payload {
-                    row("Tweet", p.url)
-                    if let w = p.waybackURL { row("Wayback", w) }
-                }
+        FileDetails {
+            detailRow("Staged", Date(timeIntervalSince1970: Double(item.addedAt) / 1000).formatted(date: .long, time: .shortened))
+            detailRow("From", item.source)
+            if let n = item.originalName, item.kind != .tweet { detailRow("File", n) }
+            if item.kind != .tweet && item.kind != .text {
+                detailRow("Format", item.formatLabel + (item.compatibility == .popular ? " (popular)" : " (uncommon)"))
+                if let e = item.edit { detailRow("Edited", Self.describe(e, kind: item.kind)) }
+                if let l = item.payload.composite?.layout { detailRow("Combined", "\(library.staging?.parts(item).count ?? 0) pictures, \(l.arrangement.label.lowercased())") }
             }
-        }
-    }
-
-    private func row(_ k: String, _ v: String) -> some View {
-        GridRow(alignment: .firstTextBaseline) {
-            Text(k).zfont(12).foregroundStyle(Theme.muted)
-            Text(v).zfont(12, .bold).foregroundStyle(Theme.text).textSelection(.enabled).lineLimit(2).truncationMode(.middle)
-                .frame(maxWidth: .infinity, alignment: .trailing).multilineTextAlignment(.trailing)
+            if let w = item.info.width, let h = item.info.height, w > 0, h > 0 { detailRow("Resolution", "\(w) × \(h)") }
+            if let ms = item.info.durationMs, ms > 0 { detailRow("Duration", Duration.milliseconds(ms).formatted(.time(pattern: .minuteSecond))) }
+            if item.kind != .tweet { detailRow("File size", ByteCountFormatter.string(fromByteCount: item.bytes, countStyle: .file)) }
+            if case .tweet(let p) = item.payload {
+                detailRow("Tweet", p.url)
+                if let w = p.waybackURL { detailRow("Wayback", w) }
+            }
         }
     }
 }

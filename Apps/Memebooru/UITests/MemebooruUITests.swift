@@ -279,6 +279,50 @@ final class MemebooruUITests: XCTestCase {
         waitGone(el("postTitle"), "the post page to close")
     }
 
+    func testPostShowsNotesAndTagsOnOpenAndResetsOnNext() throws {
+        launch(try SeededCollection.make { s in
+            try s.commit(s.picture("first", pattern: 1, tags: ["mountain"]))
+            var item = try s.picture("second", pattern: 2, tags: ["island"])
+            item.context = "A quiet beach"
+            try s.staging.update(item)
+            try s.commit(item)
+        })
+        wait("two posts") { postCells.count == 2 }
+        XCTAssertFalse(app.staticTexts.matching(NSPredicate(format: "value CONTAINS '160 × 120'")).firstMatch.exists)
+        postCells.firstMatch.click()
+        waitText("postTitle", "island")
+        let window = app.windows.firstMatch.frame
+        let note = app.staticTexts.matching(NSPredicate(format: "value CONTAINS 'A quiet beach'")).firstMatch
+        let tag = app.buttons.matching(NSPredicate(format: "label == 'Remove island'")).firstMatch
+        for element in [el("postTitle"), note, tag] {
+            XCTAssertTrue(element.exists && window.contains(element.frame), "visible without scrolling: \(element)")
+        }
+        let sha = app.staticTexts.matching(NSPredicate(format: "value == 'SHA-256'")).firstMatch
+        XCTAssertFalse(sha.exists)
+        el("postDetails").click()
+        XCTAssertTrue(sha.waitForExistence(timeout: 3))
+        el("postNext").click()
+        waitText("postTitle", "mountain")
+        XCTAssertFalse(note.exists || tag.exists || sha.exists)
+        el("postPrevious").click()
+        waitText("postTitle", "island")
+        XCTAssertTrue(note.exists && tag.exists)
+
+        el("editPostNotes").click()
+        let context = app.textFields.matching(identifier: "postContext").firstMatch
+        type("updatednote", into: context, replacing: true)
+        XCTAssertEqual(text(context), "updatednote")
+        el("savePostNotes").click()
+        let updated = app.staticTexts.matching(NSPredicate(format: "value CONTAINS 'updatednote'")).firstMatch
+        XCTAssertTrue(updated.waitForExistence(timeout: 3))
+        el("postNext").click()
+        waitText("postTitle", "mountain")
+        el("postPrevious").click()
+        waitText("postTitle", "island")
+        XCTAssertTrue(updated.exists)
+        XCTAssertFalse(note.exists)
+    }
+
     /// Layout sanity from element frames (no pixel goldens): grid cells are one size, in rows, inside the
     /// window and not overlapping; the staged page puts its side column to the right of the picture.
     func testLayoutOfGridAndStagedPage() throws {
