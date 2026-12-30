@@ -73,6 +73,90 @@ final class StagingEditor {
     }
 }
 
+/// Each page owns its input, including a post opened from another post.
+@Observable @MainActor
+final class PostEditor {
+    let id: MemeID
+    private(set) var saved: Meme
+    private(set) var tags: [Tag]
+    var text = ""
+    var verbatim = ""
+    var context = ""
+    var general = ""
+    var meta = ""
+    var editingTags = false
+
+    init(_ meme: Meme, tags: [Tag]) {
+        id = meme.id
+        saved = meme
+        self.tags = tags
+        refresh(meme, tags: tags)
+    }
+
+    func refresh(_ meme: Meme, tags: [Tag]) {
+        saved = meme
+        text = meme.textExact ?? ""
+        verbatim = meme.textVerbatim ?? ""
+        context = meme.context ?? ""
+        self.tags = tags
+        cancelTags()
+    }
+
+    private func line(_ kind: TagKind) -> String {
+        tags.filter { $0.kind == kind }.map(\.name).joined(separator: " ")
+    }
+
+    func cancelTags() {
+        general = line(.normal)
+        meta = line(.meta)
+        editingTags = false
+    }
+
+    private var changedTags: Bool { general != line(.normal) || meta != line(.meta) }
+    private var changedNotes: Bool {
+        text != (saved.textExact ?? "") || verbatim != (saved.textVerbatim ?? "") ||
+        context != (saved.context ?? "")
+    }
+    var changed: Bool { changedNotes || changedTags }
+
+    func refreshMedia(_ post: Meme) {
+        saved.payload = post.payload
+        saved.kind = post.kind
+        saved.presentation = post.presentation
+    }
+
+    /// Merge only the edited fields into the current row. A relayout, sync or conversion
+    /// can change the post while this page is open.
+    func write(to c: Collection) throws -> (Meme, [Tag]) {
+        try c.db.transaction {
+            guard var post = try c.memes.get(id), post.deletedAt == nil else {
+                throw CollectionError("This post is no longer available.")
+            }
+            if text != (saved.textExact ?? "") { post.textExact = text.isEmpty ? nil : text }
+            if verbatim != (saved.textVerbatim ?? "") { post.textVerbatim = verbatim.isEmpty ? nil : verbatim }
+            if context != (saved.context ?? "") { post.context = context.isEmpty ? nil : context }
+            if changedNotes { try c.memes.update(post) }
+            if changedTags {
+                // Apply the difference, so a sync can add or remove other tags independently.
+                let before = Set(tags.map(\.id))
+                var wanted = Set<Int64>()
+                for (line, kind) in [(meta, TagKind.meta), (general, .normal)] {
+                    for raw in line.split(whereSeparator: \.isWhitespace) {
+                        let tag = try c.tags.ensure(String(raw), kind: kind)
+                        if wanted.insert(tag.id).inserted, !before.contains(tag.id) {
+                            try c.memes.addTag(id, tag.name, kind: kind)
+                        }
+                    }
+                }
+                for tag in try c.memes.tags(of: id) where before.contains(tag.id) && !wanted.contains(tag.id) {
+                    try c.memes.removeTag(id, tag.name)
+                }
+            }
+            return (try c.memes.get(id) ?? post, try c.memes.tags(of: id))
+        }
+    }
+}
+
 /// App-wide state: the open collection, search results, staging, thumbnails.
 @Observable @MainActor
 final class Library {
@@ -167,7 +251,7 @@ final class Library {
     var selection: MemeID?
     var section: Section = .gallery
     /// Stack of open post-detail views, presented as an interactive overlay (browser-style back-swipe).
-    var detailStack: [MemeID] = []
+    private(set) var detailStack: [PostEditor] = []
     /// Bumped to request an animated pop of the top detail; the navigator runs the animation then removes it.
     private(set) var popToken = 0
     var wantSearchFocus = false
@@ -226,7 +310,7 @@ final class Library {
             errorMessage = "Wait for the current operation to finish before switching collections."
             return
         }
-        guard finishStagedEditing(keepOpen: true) else { return }
+        guard savePost(), finishStagedEditing(keepOpen: true) else { return }
         if !UITesting.active { SharedCollection.shareMachineID() }
         do {
             let c = try Collection.openOrCreate(at: url)
@@ -244,6 +328,11 @@ final class Library {
             stagingSelecting = false
             stagingEditor = nil
             stagedItems = []
+            results = []
+            nextCursor = nil
+            duplicateClusters = []
+            containments = []
+            scannedFiles = [:]
             committing.removeAll()
             busy = nil
             dismissUndo()
@@ -291,7 +380,7 @@ final class Library {
                 let meme = try? staging.commit(item.id, convert: true, keepOriginal: true)
                 await MainActor.run {
                     self.reloadStaging(); self.runSearch(reset: true); self.reloadTags()
-                    if let meme { self.detailStack = [meme.id] }
+                    if let meme { self.openDetailReplacing(meme.id) }
                 }
             }
         }
@@ -320,7 +409,7 @@ final class Library {
             section = .staging
             openStaged = (p == "first" ? shownStaged.first : shownStaged.first { $0.id.hasPrefix(p) })?.id
         }
-        if let prefix = d.string(forKey: "open"), let m = results.first(where: { $0.id.rawValue.hasPrefix(prefix) }) { detailStack = [m.id] }
+        if let prefix = d.string(forKey: "open"), let m = results.first(where: { $0.id.rawValue.hasPrefix(prefix) }) { openDetailReplacing(m.id) }
     }
 
     func reloadAll() {
@@ -335,68 +424,76 @@ final class Library {
     // MARK: - Search
 
     private func scheduleSearch() {
+        nextCursor = nil  // The old grid may still trigger onAppear during the debounce.
         searchTask?.cancel()
         searchTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(150))
             guard !Task.isCancelled, let self else { return }
+            self.searchTask = nil
             self.runSearch(reset: true)
         }
     }
 
-    func runSearch(reset: Bool) {
-        guard let c = collection else { return }
+    func runSearch(reset: Bool, preservingDepth: Bool = false) {
+        guard let c = collection, reset || nextCursor != nil else { return }
+        if reset { searchTask?.cancel(); searchTask = nil }
+        let keepDepth = reset && (preservingDepth || !detailStack.isEmpty)
         do {
-            let page = try c.search.search(query, limit: 80, after: reset ? nil : nextCursor)
+            let page = try c.search.search(query, limit: keepDepth ? max(80, results.count) : 80,
+                                           after: reset ? nil : nextCursor)
             results = reset ? page.memes : results + page.memes
             nextCursor = page.next
+            if reset, let id = detailStack.last?.id { loadMoreIfNeeded(currentID: id) }
         } catch { errorMessage = "\(error)" }
     }
 
-    func loadMoreIfNeeded(current: Meme) {
-        guard let last = results.last, last.id == current.id, nextCursor != nil else { return }
+    func refreshSearchAfterEdit() {
+        if !query.isEmpty { runSearch(reset: true, preservingDepth: true) }
+    }
+
+    func loadMoreIfNeeded(currentID: MemeID) {
+        guard results.last?.id == currentID, nextCursor != nil else { return }
         runSearch(reset: false)
     }
 
     /// Tap on a tag anywhere → gallery filtered by that tag.
     func search(tag name: String) {
-        guard finishStagedEditing() else { return }
-        detailStack = []
-        openStaged = nil
-        section = .gallery
-        query = name
+        typedQuery = name
     }
 
     /// Search box binding: typing shows results immediately, wherever you were.
     var typedQuery: String {
         get { query }
         set {
-            guard finishStagedEditing() else { return }
+            guard savePost(), finishStagedEditing() else { return }
             query = newValue
             if section != .gallery || !detailStack.isEmpty || openStaged != nil { section = .gallery; detailStack = []; openStaged = nil }
         }
     }
 
     /// Top-nav navigation: switch section, pop any pushed detail page.
-    func go(_ s: Section) {
-        guard finishStagedEditing() else { return }
+    @discardableResult
+    func go(_ s: Section) -> Bool {
+        guard savePost(), finishStagedEditing() else { return false }
         detailStack = []
         openStaged = nil
         section = s
         if s == .staging { reloadStaging() }
         if s == .history { reloadUndoHistory() }
+        return true
     }
 
-    /// Replace tags from two text lines: the normal-tag line and the meta line.
-    func setTags(_ id: MemeID, normal: String, meta: String) -> Bool {
+    /// A failed save keeps the page and its input intact so the user can correct it.
+    @discardableResult
+    func savePost() -> Bool {
+        guard let editor = detailStack.last, editor.changed else { return true }
         guard let c = collection else { return false }
         do {
-            let names = normal.split(whereSeparator: \.isWhitespace).map(String.init)
-            let metadata = meta.split(whereSeparator: \.isWhitespace).map(String.init)
-            try c.db.transaction {
-                for name in metadata { _ = try c.tags.ensure(name, kind: .meta) }
-                try c.memes.setTags(id, names + metadata)
-            }
-            reloadTags()
+            let (post, tags) = try editor.write(to: c)
+            if tags != editor.tags { reloadTags() }
+            editor.refresh(post, tags: tags)
+            refreshResult(post.id)
+            refreshSearchAfterEdit()
             return true
         } catch { errorMessage = "\(error)"; return false }
     }
@@ -501,17 +598,23 @@ final class Library {
         guard let collection else { return false }
         do {
             try collection.memes.update(meme)
+            refreshOpenMedia(meme.id)
             refreshResult(meme.id)
+            refreshSearchAfterEdit()
             return true
         } catch { errorMessage = "\(error)"; return false }
     }
 
-    func addTag(_ id: MemeID, _ name: String, kind: TagKind) {
-        do { try collection?.memes.addTag(id, name, kind: kind); reloadTags() } catch { errorMessage = "\(error)" }
-    }
-
     func removeTag(_ id: MemeID, _ name: String) {
-        do { try collection?.memes.removeTag(id, name); reloadTags() } catch { errorMessage = "\(error)" }
+        guard let c = collection, savePost() else { return }
+        do {
+            try c.memes.removeTag(id, name)
+            if let editor = detailStack.last, editor.id == id {
+                editor.refresh(editor.saved, tags: try c.memes.tags(of: id))
+            }
+            reloadTags()
+            refreshSearchAfterEdit()
+        } catch { errorMessage = "\(error)" }
     }
 
     func setTagKind(_ tag: Tag, _ kind: TagKind) {
@@ -520,7 +623,7 @@ final class Library {
 
     @discardableResult
     func delete(_ id: MemeID) -> Bool {
-        guard let collection else { return false }
+        guard let collection, savePost() else { return false }
         do {
             let summary = try collection.deleteMeme(id)
             results.removeAll { $0.id == id }
@@ -528,10 +631,6 @@ final class Library {
             showUndo(summary)
             return true
         } catch { errorMessage = "\(error)"; return false }
-    }
-
-    func addRelation(_ r: Relation) {
-        do { try collection?.memes.addRelation(r) } catch { errorMessage = "\(error)" }
     }
 
     private func threadLoader() -> TweetThreadLoader? {
@@ -603,6 +702,11 @@ final class Library {
         if let i = results.firstIndex(where: { $0.id == id }), let m = meme(id) { results[i] = m }
     }
 
+    func refreshOpenMedia(_ id: MemeID) {
+        guard let post = meme(id) else { return }
+        for page in detailStack where page.id == id { page.refreshMedia(post) }
+    }
+
     // MARK: - Undo (persists across restarts)
 
     /// Pin the strip to this action. Opening History must never silently retarget it.
@@ -648,7 +752,7 @@ final class Library {
     }
 
     private func performUndo(_ action: (UndoLog) throws -> Void) {
-        guard let collection, canUndo, finishStagedEditing(keepOpen: true) else { return }
+        guard let collection, canUndo, savePost(), finishStagedEditing(keepOpen: true) else { return }
         do {
             try action(collection.undo)
             dismissUndo()
@@ -672,11 +776,39 @@ final class Library {
         waybackRetryAt = (try? c.wayback.nextRetryAt()).flatMap { $0 }.map { Date(timeIntervalSince1970: Double($0) / 1000) }
     }
 
+    var postBackTitle: String {
+        if detailStack.count > 1 { return "Back" }
+        if openStaged != nil { return "Staging" }
+        switch section {
+        case .gallery: return query.isEmpty ? "Posts" : "Search"
+        case .staging: return "Staging"
+        case .duplicates: return "Duplicates"
+        case .history: return "History"
+        case .tags: return "Tags"
+        case .sync: return "Sync"
+        }
+    }
+
+    func postPosition(_ id: MemeID) -> String? {
+        guard let index = results.firstIndex(where: { $0.id == id }) else { return nil }
+        return "\(index + 1) of \(results.count)\(nextCursor == nil ? "" : "+")"
+    }
+
     /// Open a post's detail view on top of the current one (or the gallery).
-    func openDetail(_ id: MemeID) { stopAudioPreview(); detailStack.append(id) }
+    func openDetail(_ id: MemeID, replacing: Bool = false) {
+        guard let c = collection, savePost() else { return }
+        do {
+            guard let post = try c.memes.get(id) else { throw CollectionError("Post not found.") }
+            let editor = PostEditor(post, tags: try c.memes.tags(of: id))
+            stopAudioPreview()
+            if replacing, !detailStack.isEmpty { detailStack.removeLast() }
+            detailStack.append(editor)
+            loadMoreIfNeeded(currentID: id)
+        } catch { errorMessage = "\(error)" }
+    }
     /// Replace the current detail with another (prev/next navigation — doesn't grow the stack).
     func openDetailReplacing(_ id: MemeID) {
-        if detailStack.isEmpty { detailStack = [id] } else { detailStack[detailStack.count - 1] = id }
+        openDetail(id, replacing: true)
     }
     /// The meme `delta` positions away in the current search results (−1 = previous, +1 = next).
     func neighbor(of id: MemeID, _ delta: Int) -> MemeID? {
@@ -688,7 +820,14 @@ final class Library {
     func popDetail() { if !detailStack.isEmpty || openStaged != nil { popToken += 1 } }
     /// Remove the top detail immediately (called by the navigator at the end of its animation).
     func popDetailImmediate() {
-        if !detailStack.isEmpty { detailStack.removeLast() }
+        if !detailStack.isEmpty {
+            guard savePost() else { return }
+            detailStack.removeLast()
+            if let editor = detailStack.last, let post = meme(editor.id) {
+                editor.refresh(post, tags: tags(of: editor.id))
+                loadMoreIfNeeded(currentID: editor.id)
+            }
+        }
         else if finishStagedEditing() { openStaged = nil }
     }
 
@@ -767,18 +906,54 @@ final class Library {
     @discardableResult
     private func discard(_ items: [StagedItem]) -> Bool {
         guard let c = collection, !items.isEmpty else { return false }
+        if let item = items.first(where: { $0.id == stagingEditor?.id }), saveStagedEditor(item) == nil { return false }
         do {
             let summary = try c.discardStaged(items)
             reloadStaging(); showUndo(summary)
             return true
         } catch { errorMessage = "\(error)"; return false }
     }
-    func deleteAllTweets() {
-        guard let c = collection else { return }
-        let ids = (try? c.search.search("tweet", limit: 100_000).memes.filter { $0.kind == .tweet }.map(\.id)) ?? []
-        guard !ids.isEmpty else { errorMessage = "No tweets to delete."; return }
-        do { showUndo(try c.deleteMemes(ids, label: "Delete \(ids.count) tweets")); reloadAll() }
-        catch { errorMessage = "\(error)" }
+    struct TweetDeletion {
+        fileprivate let collection: Collection
+        fileprivate let ids: [MemeID]
+        var count: Int { ids.count }
+
+        /// Match the Posts gallery, leaving hidden thread context and drafts alone.
+        fileprivate init(_ c: Collection) throws {
+            collection = c
+            let chain = try c.tags.resolve(Collection.chainTag)?.id
+            ids = try c.db.query("""
+                SELECT id FROM meme m WHERE kind = 'tweet' AND deleted_at IS NULL
+                AND NOT EXISTS (SELECT 1 FROM meme_tag WHERE meme_id = m.id AND tag_id = ?)
+                ORDER BY id
+                """, [chain]) { MemeID($0.string(0)) }
+        }
+    }
+
+    func reviewTweetDeletion() -> TweetDeletion? {
+        guard let c = collection, canUndo, savePost() else { return nil }
+        do {
+            let request = try TweetDeletion(c)
+            guard !request.ids.isEmpty else { throw CollectionError("No tweets to delete.") }
+            return request
+        } catch { errorMessage = "\(error)"; return nil }
+    }
+
+    func deleteTweets(_ request: TweetDeletion) {
+        guard let c = collection, canUndo, savePost() else { return }
+        do {
+            let summary = try c.db.transaction {
+                guard request.collection === c, try TweetDeletion(c).ids == request.ids else {
+                    throw CollectionError("The collection changed. Review the tweets again.")
+                }
+                return try c.deleteMemes(request.ids, label: "Deleted \(plural(request.count, "tweet"))")
+            }
+            let removed = Set(request.ids)
+            detailStack.removeAll { removed.contains($0.id) }
+            if let selection, removed.contains(selection) { self.selection = nil }
+            showUndo(summary)
+            reloadAll()
+        } catch { errorMessage = "\(error)" }
     }
 
     // MARK: - x.com
@@ -1030,6 +1205,7 @@ final class Library {
                 if case .failure(let e) = result { self.errorMessage = "\(e)" }
                 self.loader.forgetAll()
                 self.aspectCache = [:]
+                self.refreshOpenMedia(id)
                 self.runSearch(reset: true)
                 done()
             }
@@ -1163,62 +1339,102 @@ final class Library {
 
     // MARK: - Duplicates
 
+    @ObservationIgnored private var scannedFiles: [MemeID: String] = [:]
+    private(set) var containments: [ContainmentVM] = []
+
     func scanDuplicates() {
-        guard let c = collection else { return }
+        guard let c = collection, busy == nil else { return }
         busy = "Scanning…"
         let images = platform.images
-        Task.detached {
-            let clusters = (try? DuplicateScanner(collection: c).clusters()) ?? []
-            let scanner = ContainmentScanner(collection: c, decode: { (try? images.decode($0, maxSide: 512)).map { GrayImage($0) } })
-            let found = (try? scanner.scan()) ?? []
-            let vms: [ContainmentVM] = found.compactMap { r in
-                guard let a = try? c.memes.get(r.container), let b = try? c.memes.get(r.contained) else { return nil }
-                return ContainmentVM(container: a, contained: b, inliers: r.inliers)
+        Task {
+            let result = await MediaLoader.run {
+                Result {
+                    // A post's ID survives replacing its file. Keep the identity the scan started with.
+                    let files = try c.db.query("""
+                        SELECT a.meme_id, a.sha256 FROM asset a JOIN meme m ON m.id = a.meme_id
+                        WHERE a.role = 'primary' AND m.deleted_at IS NULL GROUP BY a.meme_id HAVING count(*) = 1
+                        """, []) { (MemeID($0.string(0)), $0.string(1)) }
+                    let clusters = try DuplicateScanner(collection: c).clusters()
+                    let scanner = ContainmentScanner(collection: c) { url in
+                        (try? images.decode(url, maxSide: 512)).map { GrayImage($0) }
+                    }
+                    let crops: [ContainmentVM] = try scanner.scan().compactMap { r in
+                        guard let a = try c.memes.get(r.container), let b = try c.memes.get(r.contained),
+                              a.deletedAt == nil, b.deletedAt == nil else { return nil }
+                        return ContainmentVM(container: a, contained: b, inliers: r.inliers)
+                    }
+                    let ids = Set(clusters.flatMap(\.members) + crops.flatMap { [$0.container.id, $0.contained.id] })
+                    return (clusters, crops, Dictionary(uniqueKeysWithValues: files.filter { ids.contains($0.0) }))
+                }
             }
-            await MainActor.run { self.duplicateClusters = clusters; self.containments = vms; self.busy = nil }
+            guard self.collection === c else { return }
+            busy = nil
+            do { (duplicateClusters, containments, scannedFiles) = try result.get() }
+            catch { errorMessage = "\(error)" }
         }
     }
 
-    // MARK: - Containment (crops)
-
-    private(set) var containments: [ContainmentVM] = []
-
-    /// Record "container contains contained" and drop the pair from the review list.
-    func markContains(_ vm: ContainmentVM) {
-        addRelation(Relation(from: vm.container.id, to: vm.contained.id, kind: .contains))
-        containments.removeAll { $0.id == vm.id }
-    }
-    /// The crop is redundant: record the relation, then soft-delete the contained (smaller) image.
-    func deleteCrop(_ vm: ContainmentVM) {
-        addRelation(Relation(from: vm.container.id, to: vm.contained.id, kind: .contains))
-        delete(vm.contained.id)
-        containments.removeAll { $0.id == vm.id }
-    }
-    func dismissContainment(_ vm: ContainmentVM) {
-        do { try collection.map { try DuplicateScanner(collection: $0).dismiss(vm.container.id, vm.contained.id) } } catch { errorMessage = "\(error)" }
-        containments.removeAll { $0.id == vm.id }
-    }
-
-    func keep(_ id: MemeID, in cluster: DuplicateCluster) {
-        guard let c = collection else { return }
+    private func reviewDuplicates(_ ids: [MemeID], current: Bool, removing removed: [MemeID] = [],
+                                  action: (Collection) throws -> Void) {
+        guard let c = collection, busy == nil else { return }
+        let stale = CollectionError("These posts have changed or are unavailable. Scan the collection again.")
+        guard current else { errorMessage = stale.description; return }
         do {
-            try DuplicateScanner(collection: c).resolve(cluster, keeping: id, memes: c.memes)
-            let gone = Set(cluster.members.filter { $0 != id })
-            results.removeAll { gone.contains($0.id) }
-            duplicateClusters.removeAll { $0 == cluster }
+            let summary = try c.db.transaction { () -> String? in
+                for id in ids {
+                    guard let meme = try c.memes.get(id), meme.deletedAt == nil,
+                          let file = try c.memes.primaryAsset(of: id), scannedFiles[id] == file.sha256,
+                          c.media.exists(sha256: file.sha256, ext: file.ext) else { throw stale }
+                }
+                try action(c)
+                return removed.isEmpty ? nil : try c.deleteMemes(removed)
+            }
+            let gone = Set(removed)
+            duplicateClusters.removeAll { $0.members == ids || !gone.isDisjoint(with: $0.members) }
+            containments.removeAll {
+                [$0.container.id, $0.contained.id] == ids || gone.contains($0.container.id) || gone.contains($0.contained.id)
+            }
+            if let summary {
+                results.removeAll { gone.contains($0.id) }
+                if let selection, gone.contains(selection) { self.selection = nil }
+                showUndo(summary)
+            }
         } catch { errorMessage = "\(error)" }
     }
 
+    func markContains(_ vm: ContainmentVM, deleteCrop: Bool = false) {
+        let a = vm.container.id, b = vm.contained.id
+        reviewDuplicates([a, b], current: containments.contains { $0.id == vm.id }, removing: deleteCrop ? [b] : []) {
+            try $0.memes.addRelation(Relation(from: a, to: b, kind: .contains))
+        }
+    }
+
+    func deleteCrop(_ vm: ContainmentVM) { markContains(vm, deleteCrop: true) }
+
+    func dismissContainment(_ vm: ContainmentVM) {
+        let a = vm.container.id, b = vm.contained.id
+        reviewDuplicates([a, b], current: containments.contains { $0.id == vm.id }) {
+            try DuplicateScanner(collection: $0).dismiss(a, b)
+        }
+    }
+
+    func keep(_ id: MemeID, in cluster: DuplicateCluster) {
+        let others = cluster.members.filter { $0 != id }
+        reviewDuplicates(cluster.members, current: cluster.members.contains(id) && duplicateClusters.contains(cluster), removing: others) { c in
+            for other in others { try c.memes.addRelation(Relation(from: id, to: other, kind: .duplicate)) }
+        }
+    }
+
     func markVariants(_ cluster: DuplicateCluster) {
-        guard let c = collection else { return }
-        do { try DuplicateScanner(collection: c).markVariants(cluster, memes: c.memes); duplicateClusters.removeAll { $0 == cluster } }
-        catch { errorMessage = "\(error)" }
+        reviewDuplicates(cluster.members, current: duplicateClusters.contains(cluster)) {
+            try DuplicateScanner(collection: $0).markVariants(cluster, memes: $0.memes)
+        }
     }
 
     func dismiss(_ cluster: DuplicateCluster) {
-        guard let c = collection else { return }
-        do { try DuplicateScanner(collection: c).dismiss(cluster); duplicateClusters.removeAll { $0 == cluster } }
-        catch { errorMessage = "\(error)" }
+        reviewDuplicates(cluster.members, current: duplicateClusters.contains(cluster)) {
+            try DuplicateScanner(collection: $0).dismiss(cluster)
+        }
     }
 
     // MARK: - Tags

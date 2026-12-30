@@ -528,6 +528,7 @@ struct AddMenu: View {
     @State private var open = false
     @State private var showTweet = false
     @State private var showText = false
+    @State private var deletion: Library.TweetDeletion?
     @State private var input = ""
     var body: some View {
         HeaderLink(title: "Add", image: "PixelAdd", active: open) { open.toggle() }
@@ -537,6 +538,14 @@ struct AddMenu: View {
             }
             .sheet(isPresented: $showTweet) { PromptSheet(title: "Tweet URL", text: $input, placeholder: "https://x.com/user/status/…") { library.importTweet(input); input = "" } }
             .sheet(isPresented: $showText) { PromptSheet(title: "Text meme", text: $input, placeholder: "Paste text…", multiline: true) { library.stage(text: input); input = "" } }
+            .alert("Delete \(plural(deletion?.count ?? 0, "tweet")) from Posts?",
+                   isPresented: Binding(get: { deletion != nil }, set: { if !$0 { deletion = nil } }),
+                   presenting: deletion) { request in
+                Button("Delete", role: .destructive) { library.deleteTweets(request) }
+                Button("Cancel", role: .cancel) {}
+            } message: { _ in
+                Text("This affects the whole collection, even when searching. Drafts and hidden thread context stay. You can restore the posts from History.")
+            }
     }
 
     private var dropdown: some View {
@@ -556,7 +565,8 @@ struct AddMenu: View {
             HeaderMenuSeparator()
             row(library.waybackEnabled ? "Pause Wayback archiving" : "Resume Wayback archiving",
                 library.waybackEnabled ? "pause.circle" : "play.circle") { library.setWayback(enabled: !library.waybackEnabled) }
-            row("Delete all tweets…", "trash", danger: true) { library.deleteAllTweets() }
+            row("Delete all tweets…", "trash", danger: true) { deletion = library.reviewTweetDeletion() }
+                .disabled(!library.canUndo)
         }
     }
 
@@ -587,7 +597,7 @@ struct SearchBox: View {
                 .onChange(of: library.wantSearchFocus) { _, v in if v { focused = true; library.wantSearchFocus = false } }
                 .padding(.horizontal, Space.s)
             if !library.query.isEmpty {
-                Button { library.query = "" } label: {
+                Button { library.typedQuery = "" } label: {
                     Image(systemName: "xmark.circle.fill").font(.system(size: 12)).foregroundStyle(Theme.muted)
                         .frame(width: 28, height: 30).contentShape(Rectangle())
                 }.buttonStyle(.plain).linkPointer().accessibilityLabel("Clear search")
@@ -644,8 +654,7 @@ struct SearchBox: View {
         let neg = lastToken.negated
         if parts.isEmpty { parts = [""] }
         parts[parts.count - 1] = (neg ? "-" : "") + s.text
-        library.query = parts.joined(separator: " ") + " "
-        library.go(.gallery)
+        library.typedQuery = parts.joined(separator: " ") + " "
     }
 }
 

@@ -183,7 +183,13 @@ private func near(_ a: (Int, Int, Int), _ b: (Int, Int, Int)) -> Bool { abs(a.0 
         #expect(try t.collection.memes.tags(of: meme.id).map(\.name).contains(compositeTag))
         #expect(try t.collection.search.search(compositeTag).memes.map(\.id) == [meme.id])
 
+        // Simulate a note arriving after the renderer read the post, before it writes the layout.
+        try t.collection.db.exec("""
+            CREATE TEMP TRIGGER note_during_relayout AFTER INSERT ON asset WHEN NEW.role = 'primary'
+            BEGIN UPDATE meme SET context = 'new note' WHERE id = NEW.meme_id; END
+            """)
         let primary = try t.collection.recombine(meme.id, layout: CompositeLayout(.column), order: [1, 0], analyzer: analyzer)
+        #expect(try t.collection.memes.get(meme.id)?.context == "new note")
         #expect(primary.width == 300 && primary.height == 1200)
         #expect(try t.collection.memes.primaryAsset(of: meme.id)?.sha256 == primary.sha256)
         #expect(try t.collection.parts(of: meme.id).map(\.sha256) == [b.sha256, a.sha256])

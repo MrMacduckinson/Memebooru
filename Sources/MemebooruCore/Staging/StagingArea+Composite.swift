@@ -224,8 +224,9 @@ extension Collection {
     /// replaces the old one (both stay in the media store; the change syncs like any edit).
     @discardableResult
     public func recombine(_ id: MemeID, layout: CompositeLayout, order: [Int]? = nil, analyzer: MediaAnalyzer) throws -> Asset {
-        guard var meme = try memes.get(id), meme.payload.composite != nil else { throw CollectionError("not a combined picture") }
-        var parts = try parts(of: id)
+        guard let meme = try memes.get(id), meme.deletedAt == nil, meme.payload.composite != nil else { throw CollectionError("not a combined picture") }
+        let originals = try parts(of: id)
+        var parts = originals
         guard parts.count >= 2 else { throw CollectionError("this combined picture has lost its parts") }
         if let order {
             guard order.sorted() == Array(parts.indices) else { throw CollectionError("the new order must use every picture once") }
@@ -242,13 +243,18 @@ extension Collection {
                             mime: MediaType.detect(ext: stored.ext)?.mime ?? "image/png",
                             width: info.width, height: info.height, bytes: stored.bytes, dhash: info.dhash, phash: info.phash,
                             originalName: old?.originalName.map { MediaStore.fileName(($0 as NSString).deletingPathExtension, ext: made.ext) })
-        meme.payload = .composite(CompositePayload(layout: layout))
         try db.transaction {
+            guard try self.parts(of: id) == originals else { throw CollectionError("The pictures changed. Reopen the editor.") }
             try memes.putAsset(primary)
             if order != nil {
                 for (i, var p) in parts.enumerated() { p.order = i; try memes.putAsset(p) }
             }
-            try memes.update(meme)
+            // Rendering can take seconds. Merge the layout into the latest notes and text.
+            guard var current = try memes.get(id), current.deletedAt == nil, current.payload == meme.payload else {
+                throw CollectionError("The combined post changed. Reopen the editor.")
+            }
+            current.payload = .composite(CompositePayload(layout: layout))
+            try memes.update(current)
         }
         _ = try? analyzer.ensureThumbnail(for: stored.url, sha256: stored.sha256, kind: .image, in: media)
         return primary

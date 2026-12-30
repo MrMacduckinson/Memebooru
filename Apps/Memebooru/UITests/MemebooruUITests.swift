@@ -474,6 +474,22 @@ final class MemebooruUITests: XCTestCase {
         waitText("postTitle", "island")
         XCTAssertTrue(updated.exists)
         XCTAssertFalse(note.exists)
+
+        el("editPostNotes").click()
+        type("nextsave", into: context, replacing: true)
+        XCTAssertTrue(el("savePostChanges").waitForExistence(timeout: 3))
+        el("postNext").click()
+        waitText("postTitle", "mountain")
+        el("postPrevious").click()
+        waitText("postTitle", "island")
+        let saved = app.staticTexts.matching(NSPredicate(format: "value CONTAINS 'nextsave'")).firstMatch
+        XCTAssertTrue(saved.waitForExistence(timeout: 3))
+        el("editPostNotes").click()
+        type("temporary", into: context, replacing: true)
+        el("revertPostChanges").click()
+        XCTAssertEqual(text(context), "nextsave")
+        el("postBack").click()
+        waitGone(el("postTitle"), "edited post closed")
     }
 
     /// Layout sanity from element frames (no pixel goldens): grid cells are one size, in rows, inside the

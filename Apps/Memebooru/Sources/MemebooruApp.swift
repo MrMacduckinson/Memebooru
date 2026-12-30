@@ -24,6 +24,11 @@ struct MemebooruApp: App {
                 Button("Add Files…") { library.presentFileImporter = true }.keyboardShortcut("o")
                 Button("Open Collection…") { library.presentCollectionPicker = true }.keyboardShortcut("o", modifiers: [.command, .shift])
             }
+            CommandGroup(replacing: .saveItem) {
+                Button("Save Post") { library.savePost() }
+                    .keyboardShortcut("s")
+                    .disabled(library.detailStack.last?.changed != true)
+            }
             CommandGroup(after: .sidebar) {
                 Button("Zoom In") { library.zoomIn() }.keyboardShortcut("+", modifiers: .command)
                 Button("Zoom In") { library.zoomIn() }.keyboardShortcut("=", modifiers: .command)

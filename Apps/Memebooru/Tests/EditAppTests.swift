@@ -72,3 +72,189 @@ import MemebooruCore
         }
     }
 }
+
+@MainActor
+@Suite(.serialized) struct PostSearchTests {
+    @Test func tweetDeletionRequiresTheReviewedSetAndPreservesThreadContext() throws {
+        let f = try AppFixture(); defer { f.tearDown() }
+        let l = f.library, c = f.collection
+        let tweet = Meme(kind: .tweet), hidden = Meme(kind: .tweet), text = Meme(kind: .text)
+        try c.memes.insert(tweet)
+        try c.memes.insert(hidden, tags: [Collection.chainTag])
+        try c.memes.insert(text, tags: ["tweet"])
+        let draft = try f.tweet("111", handle: "example", text: "pending")
+        l.typedQuery = "only_some_posts"
+        let request = try #require(l.reviewTweetDeletion())
+        #expect(request.count == 1)
+        #expect(try c.memes.count() == 3)
+        try c.memes.delete(tweet.id)
+        let replacement = Meme(kind: .tweet)
+        try c.memes.insert(replacement)
+        l.deleteTweets(request)
+        #expect(l.errorMessage != nil && l.undoBar == nil)
+        #expect(try c.memes.count() == 3)
+        l.errorMessage = nil
+        l.openDetail(replacement.id)
+        let updated = try #require(l.reviewTweetDeletion())
+        l.deleteTweets(updated)
+        #expect(l.errorMessage == nil && l.detailStack.isEmpty)
+        #expect(try c.memes.get(replacement.id)?.deletedAt != nil)
+        #expect(try c.memes.get(text.id)?.deletedAt == nil)
+        #expect(try c.memes.get(hidden.id)?.deletedAt == nil)
+        #expect(try f.staging.get(draft.id) != nil)
+        l.undoLast()
+        #expect(try c.memes.count() == 3)
+        let next = f.dir.deletingLastPathComponent().appendingPathComponent("Other.memebooru")
+        l.open(next, remember: false)
+        try f.collection.memes.insert(replacement)
+        l.deleteTweets(updated)
+        #expect(l.errorMessage != nil)
+        #expect(try f.collection.memes.count() == 1)
+    }
+
+    @Test func navigationSavesPostEditsAndKeepsUneditedFields() throws {
+        let f = try AppFixture(); defer { f.tearDown() }
+        let l = f.library, c = f.collection
+        let a = Meme(kind: .text, textVerbatim: "old body", context: "old context")
+        let b = Meme(kind: .text)
+        try c.memes.insert(a, tags: ["keep", "remove", "elsewhere"])
+        try c.memes.insert(b)
+        l.runSearch(reset: true)
+        l.openDetail(a.id)
+        let editor = try #require(l.detailStack.last)
+        editor.verbatim = "new body"
+        editor.general = "keep elsewhere fresh"
+        editor.meta = "year"
+        var external = a
+        external.context = "new context"
+        try c.memes.update(external)
+        try c.memes.addTag(a.id, "later")
+        try c.memes.removeTag(a.id, "elsewhere")
+        l.openDetailReplacing(b.id)
+        #expect(l.detailStack.count == 1 && l.detailStack.last?.id == b.id)
+        #expect(try c.memes.get(a.id)?.textVerbatim == "new body")
+        #expect(try c.memes.get(a.id)?.context == "new context")
+        #expect(Set(l.tags(of: a.id).map(\.name)) == ["keep", "fresh", "year", "later"])
+        l.detailStack.last?.context = "saved by back"
+        l.popDetailImmediate()
+        #expect(try c.memes.get(b.id)?.context == "saved by back")
+        l.openDetail(a.id)
+        l.detailStack.last?.context = "kept on search"
+        l.typedQuery = "fresh"
+        #expect(l.detailStack.isEmpty)
+        #expect(try c.memes.get(a.id)?.context == "kept on search")
+    }
+
+    @Test func invalidInputPreventsNavigationAndPartialWrites() throws {
+        let f = try AppFixture(); defer { f.tearDown() }
+        let l = f.library, c = f.collection
+        let a = Meme(kind: .text, textVerbatim: "original"), b = Meme(kind: .text)
+        try c.memes.insert(a, tags: ["old"])
+        try c.memes.insert(b)
+        l.openDetail(a.id)
+        let editor = try #require(l.detailStack.last)
+        editor.verbatim = "unsaved"
+        editor.general = "new -bad"
+        l.popDetailImmediate()
+        l.openDetailReplacing(b.id)
+        l.openDetail(b.id)
+        l.typedQuery = "different"
+        l.go(.history)
+        let second = f.dir.deletingLastPathComponent().appendingPathComponent("Second.memebooru")
+        l.open(second, remember: false)
+        #expect(l.collection === c && l.query.isEmpty && l.section == .gallery)
+        #expect(l.detailStack.count == 1 && l.detailStack.last === editor)
+        #expect(editor.verbatim == "unsaved" && editor.general == "new -bad")
+        #expect(try c.memes.get(a.id)?.textVerbatim == "original")
+        #expect(try c.tags.resolve("new") == nil)
+        #expect(!l.delete(a.id))
+        #expect(try c.memes.get(a.id)?.deletedAt == nil)
+        editor.cancelTags()
+        l.go(.history)
+        #expect(l.detailStack.isEmpty && l.section == .history)
+        #expect(try c.memes.get(a.id)?.textVerbatim == "unsaved")
+        #expect(try c.memes.tags(of: a.id).map(\.name) == ["old"])
+    }
+
+    @Test func nestedPostAndFailedSaveKeepTheCorrectEditor() throws {
+        let f = try AppFixture(); defer { f.tearDown() }
+        let l = f.library, c = f.collection
+        let a = Meme(kind: .text), b = Meme(kind: .text)
+        try c.memes.insert(a)
+        try c.memes.insert(b)
+        l.go(.duplicates)
+        l.openDetail(a.id)
+        #expect(l.postBackTitle == "Duplicates")
+        l.detailStack.last?.context = "parent"
+        l.openDetail(b.id)
+        #expect(l.postBackTitle == "Back")
+        #expect(try c.memes.get(a.id)?.context == "parent")
+        l.detailStack.last?.text = "child"
+        try c.db.exec("""
+            CREATE TEMP TRIGGER fail_note BEFORE UPDATE ON meme
+            BEGIN SELECT RAISE(ABORT, 'unable to write note'); END
+            """)
+        l.popDetailImmediate()
+        #expect(l.errorMessage != nil && l.detailStack.last?.text == "child")
+        #expect(try c.memes.get(b.id)?.textExact == nil)
+        try c.db.exec("DROP TRIGGER fail_note")
+        l.popDetailImmediate()
+        #expect(l.detailStack.last?.id == a.id && l.detailStack.last?.context == "parent")
+        #expect(try c.memes.get(b.id)?.textExact == "child")
+    }
+
+    @Test func noteEditsRecheckSearchAndSurviveDeleteUndo() throws {
+        let f = try AppFixture(); defer { f.tearDown() }
+        let l = f.library, c = f.collection
+        let post = Meme(kind: .text, textVerbatim: "island")
+        try c.memes.insert(post)
+        l.query = "island"
+        l.runSearch(reset: true)
+        l.openDetail(post.id)
+        #expect(l.postPosition(post.id) == "1 of 1" && l.postBackTitle == "Search")
+        l.detailStack.last?.verbatim = "forest"
+        #expect(l.savePost() && l.results.isEmpty)
+        l.detailStack.last?.context = "important"
+        #expect(l.delete(post.id))
+        l.popDetailImmediate()
+        l.undoLast()
+        #expect(try c.memes.get(post.id)?.context == "important")
+        #expect(try c.memes.get(post.id)?.deletedAt == nil)
+    }
+
+    @Test func browsingPastTheFirstPageSurvivesRefreshAndTagRemoval() throws {
+        let f = try AppFixture(); defer { f.tearDown() }
+        let l = f.library
+        let posts = (1...83).map { Meme(kind: .text, createdAt: Int64($0)) }
+        for post in posts { try f.collection.memes.insert(post, tags: ["ocean"]) }
+        l.query = "ocean"
+        l.runSearch(reset: true)
+        #expect(l.results.count == 80)
+        l.openDetail(posts[4].id)
+        l.openDetailReplacing(posts[3].id)
+        let next = try #require(l.neighbor(of: posts[3].id, 1))
+        #expect(next == posts[2].id)
+        l.openDetailReplacing(next)
+        l.runSearch(reset: true)
+        #expect(l.neighbor(of: next, 1) == posts[1].id)
+        l.removeTag(next, "ocean")
+        l.popDetailImmediate()
+        #expect(l.results.map(\.id) == posts.reversed().map(\.id).filter { $0 != next })
+    }
+
+    @Test func oldGridCannotAppendToANewSearchDuringDebounce() throws {
+        let f = try AppFixture(); defer { f.tearDown() }
+        let l = f.library
+        let oldest = Meme(kind: .text, createdAt: 0)
+        try f.collection.memes.insert(oldest, tags: ["ocean"])
+        for i in 1...80 { try f.collection.memes.insert(Meme(kind: .text, createdAt: Int64(i))) }
+        l.runSearch(reset: true)
+        let last = try #require(l.results.last)
+        #expect(l.nextCursor != nil)
+        l.query = "ocean"
+        l.loadMoreIfNeeded(currentID: last.id)
+        #expect(!l.results.contains { $0.id == oldest.id })
+        l.runSearch(reset: true)
+        #expect(l.results.map(\.id) == [oldest.id] && l.nextCursor == nil)
+    }
+}

@@ -17,7 +17,7 @@ struct DetailNavigator<Base: View>: View {
 
     private static var armDistance: CGFloat { 68 }   // short travel to trigger back
     private static var maxDrag: CGFloat { 108 }
-    private var stack: [MemeID] { library.detailStack }
+    private var stack: [PostEditor] { library.detailStack }
     private var swiping: Bool { drag > 0 }
     private var open: Bool { !stack.isEmpty || library.openStaged != nil }
     private var progress: CGFloat { min(1, drag / Self.armDistance) }
@@ -39,14 +39,12 @@ struct DetailNavigator<Base: View>: View {
                     .zIndex(0.5)
             }
 
-            ForEach(Array(stack.enumerated()), id: \.offset) { i, id in
-                if let meme = library.meme(id) {
-                    MemeDetailView(meme: meme, tags: library.tags(of: id)).id(id)
-                        .disabled(i != stack.count - 1)
-                        .accessibilityHidden(i != stack.count - 1)
-                        .background(Theme.background)
-                        .zIndex(Double(i + 1))
-                }
+            ForEach(Array(stack.enumerated()), id: \.offset) { i, editor in
+                MemeDetailView(editor: editor).id(ObjectIdentifier(editor))
+                    .disabled(i != stack.count - 1)
+                    .accessibilityHidden(i != stack.count - 1)
+                    .background(Theme.background)
+                    .zIndex(Double(i + 1))
             }
 
             if swiping, open { chip.zIndex(1000) }

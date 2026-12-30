@@ -49,6 +49,7 @@ extension Library {
                 let r = await MediaLoader.run { Result { try c.applyEdit(id, edit, analyzer: analyzer) } }
                 if case .failure(let e) = r { errorMessage = "\(e)" }
                 forgetAspect(id)
+                refreshOpenMedia(id)
                 runSearch(reset: true)
                 threadVersion += 1
             }

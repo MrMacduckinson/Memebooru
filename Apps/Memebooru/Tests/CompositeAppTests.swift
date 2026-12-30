@@ -57,8 +57,14 @@ import MemebooruCore
         f.library.runSearch(reset: true)
         #expect(f.library.compositeParts(.meme(meme.id)).count == 2)
         #expect(f.library.currentLayout(.meme(meme.id))?.arrangement == .column)     // two wide pictures: stacked
+        f.library.openDetail(meme.id)
+        f.library.detailStack.last?.context = "keep across relayout"
         f.library.applyComposite(.meme(meme.id), layout: CompositeLayout(.row), order: [1, 0])
-        try await f.eventually("the new picture") { (try f.collection.memes.primaryAsset(of: meme.id))?.width == 120 }
+        try await f.eventually("the new picture") { try f.library.busy == nil && f.collection.memes.primaryAsset(of: meme.id)?.width == 120 }
+        #expect(f.library.detailStack.last?.saved.payload.composite?.layout.arrangement == .row)
+        f.library.popDetailImmediate()
+        #expect(f.library.currentLayout(.meme(meme.id))?.arrangement == .row)
+        #expect(try f.collection.memes.get(meme.id)?.context == "keep across relayout")
         #expect(f.library.aspect(for: try #require(f.library.meme(meme.id))) == 4)
     }
 
@@ -83,5 +89,98 @@ import MemebooruCore
         #expect(!Library.combinable(try f.text("t")))
         #expect(!Library.combinable(try f.tweet("1", handle: "x", text: "y")))
         #expect(Library.combinable(try f.picture("d.png")))
+    }
+}
+
+// MARK: - Duplicate review
+
+@MainActor
+@Suite(.serialized) struct DuplicateReviewTests {
+    private func scan(_ f: AppFixture) async throws -> DuplicateCluster {
+        for _ in 0..<3 { try f.staging.commit(f.text("same text").id) }
+        f.library.runSearch(reset: true)
+        f.library.scanDuplicates()
+        try await f.eventually("duplicate scan") { f.library.busy == nil }
+        let group = try #require(f.library.duplicateClusters.first)
+        try #require(group.members.count == 3)
+        return group
+    }
+
+    @Test func switchingCollectionsInvalidatesThePreviousScan() async throws {
+        let f = try AppFixture(); defer { f.tearDown() }
+        let cluster = try await scan(f)
+        let l = f.library
+        l.open(f.dir.deletingLastPathComponent().appendingPathComponent("Second.memebooru"), remember: false)
+        #expect(l.duplicateClusters.isEmpty && l.containments.isEmpty)
+        // Synced collections can share post IDs.
+        for id in cluster.members { try f.collection.memes.insert(Meme(id: id, kind: .text)) }
+        l.keep(cluster.members[0], in: cluster)
+        l.dismiss(cluster)
+        #expect(l.errorMessage != nil)
+        #expect(try f.collection.memes.count() == 3)
+        #expect(try f.collection.db.scalarInt("SELECT count(*) FROM dismissed_pair") == 0)
+    }
+
+    @Test func staleMembersPreventDeletionAndLinking() async throws {
+        let f = try AppFixture(); defer { f.tearDown() }
+        let cluster = try await scan(f)
+        let l = f.library, c = f.collection
+        let first = cluster.members[0], last = cluster.members[2]
+        try c.memes.delete(last)
+        l.markVariants(cluster)
+        #expect(l.errorMessage != nil)
+        #expect(try c.memes.relations(of: first).isEmpty)
+        try c.memes.undelete(last)
+
+        let other = try c.media.put(data: Data("replacement".utf8), ext: "txt")
+        try c.memes.putAsset(Asset(memeID: last, role: .primary, sha256: other.sha256, ext: "txt",
+                                   mime: "text/plain", bytes: other.bytes))
+        l.errorMessage = nil
+        l.keep(first, in: cluster)
+        #expect(l.errorMessage != nil)
+        #expect(try c.memes.count() == 3)
+        #expect(try c.memes.relations(of: first).isEmpty)
+    }
+
+    @Test func failedDeletionLeavesNoLinksOrPartialUpdates() async throws {
+        let f = try AppFixture(); defer { f.tearDown() }
+        let cluster = try await scan(f)
+        let l = f.library, c = f.collection
+        let first = cluster.members[0]
+        try c.db.exec("""
+            CREATE TEMP TRIGGER reject_delete BEFORE UPDATE OF deleted_at ON meme
+            BEGIN SELECT RAISE(ABORT, 'delete failed'); END
+            """)
+        l.keep(first, in: cluster)
+        #expect(l.errorMessage?.contains("delete failed") == true)
+        #expect(l.duplicateClusters == [cluster])
+        #expect(try c.memes.count() == 3)
+        #expect(try c.memes.relations(of: first).isEmpty)
+        #expect(try c.undo.lastUndoable() == nil)
+        try c.db.exec("DROP TRIGGER reject_delete")
+        l.errorMessage = nil
+        l.keep(first, in: cluster)
+        #expect(l.errorMessage == nil && l.duplicateClusters.isEmpty)
+        #expect(try c.memes.count() == 1)
+        #expect(try c.memes.relations(of: first).count == 2)
+        l.undoLast()
+        #expect(try c.memes.count() == 3)
+    }
+
+    @Test func missingFilesAndFailedScansAreReported() async throws {
+        let f = try AppFixture(); defer { f.tearDown() }
+        let cluster = try await scan(f)
+        let l = f.library, c = f.collection
+        let file = try #require(try c.memes.primaryAsset(of: cluster.members[0]))
+        try c.media.remove(sha256: file.sha256, ext: file.ext)
+        l.keep(cluster.members[0], in: cluster)
+        #expect(l.errorMessage != nil)
+        #expect(try c.memes.count() == 3)
+
+        l.errorMessage = nil
+        try c.db.exec("CREATE TEMP TABLE dismissed_pair (invalid INTEGER)")
+        l.scanDuplicates()
+        try await f.eventually("failed scan") { l.busy == nil }
+        #expect(l.errorMessage != nil)
     }
 }

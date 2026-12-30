@@ -115,6 +115,12 @@ struct ArchiveLayout {
     var searchWidth: CGFloat { min(360, floor(width * (width <= 980 ? 0.32 : 0.28) / 4) * 4) }
     var columnGap: CGFloat { width <= 1210 ? 16 : 24 }
     var rowGap: CGFloat { compact ? 16 : width <= 1210 ? 20 : 24 }
+    // The metadata card extends 12 pt beyond its content. Leave room for both edges.
+    var detailInset: CGFloat { max(0, Space.l - gutter) }
+    func detailWidth(zoom: CGFloat) -> CGFloat {
+        let available = width - (drawer ? 0 : sidebar) - 2 * (gutter + detailInset)
+        return min(Theme.detailSidebarWidth * min(zoom, 1.2), max(0, available))
+    }
     var tileHeight: CGFloat { width <= 370 ? 108 : compact ? 120 : 128 }
     var minimumTileWidth: CGFloat {
         switch width {

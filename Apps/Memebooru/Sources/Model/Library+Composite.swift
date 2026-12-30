@@ -100,7 +100,14 @@ extension Library {
 
     /// Makes (or redraws) the combined picture in the background; `order` indexes `compositeParts(target)`.
     func applyComposite(_ target: CompositeTarget, layout: CompositeLayout, order: [Int]) {
-        guard let staging, let c = collection else { return }
+        guard let staging, let c = collection, busy == nil else { return }
+        if case .new(let ids) = target {
+            guard order.sorted() == Array(ids.indices), Set(ids).count == ids.count else {
+                errorMessage = "The pictures changed. Reopen the editor."
+                return
+            }
+            guard savePost(), finishStagedEditing(keepOpen: true) else { return }
+        }
         compositeEditor = nil
         busy = "Combining pictures…"
         let analyzer = analyzer
@@ -110,26 +117,29 @@ extension Library {
             case .new(let ids):
                 let chosen = order.map { ids[$0] }
                 let result = await MediaLoader.run { Result { try staging.combine(chosen, layout: layout) } }
+                guard collection === c else { return }
                 busy = nil
                 switch result {
                 case .success(let item):
                     stagingSelecting = false
                     reloadStaging()
                     showUndo("Combined \(ids.count) pictures")
-                    section = .staging
-                    openStaged = item.id
+                    if go(.staging) { openStaged = item.id }
                 case .failure(let e): errorMessage = "\(e)"
                 }
             case .staged(let id):
                 let result = await MediaLoader.run { Result { try staging.recombine(id, layout: layout, order: reordered) } }
+                guard collection === c else { return }
                 busy = nil
                 if case .failure(let e) = result { errorMessage = "\(e)" }
                 reloadStaging()
             case .meme(let id):
                 let result = await MediaLoader.run { Result { try c.recombine(id, layout: layout, order: reordered, analyzer: analyzer) } }
+                guard collection === c else { return }
                 busy = nil
                 if case .failure(let e) = result { errorMessage = "\(e)" }
                 forgetAspect(id)
+                refreshOpenMedia(id)
                 runSearch(reset: true)
                 threadVersion += 1          // open post pages redraw
             }

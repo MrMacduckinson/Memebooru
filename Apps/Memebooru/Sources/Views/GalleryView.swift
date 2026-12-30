@@ -20,7 +20,7 @@ struct GalleryView: View {
                         GalleryGrid(width: geo.size.width) { box in
                             ForEach(library.results, id: \.id) { m in
                                 GalleryCell(meme: m, box: box)
-                                    .onAppear { library.loadMoreIfNeeded(current: m) }
+                                    .onAppear { library.loadMoreIfNeeded(currentID: m.id) }
                             }
                         }
                     }

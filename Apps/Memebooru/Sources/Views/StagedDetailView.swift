@@ -204,16 +204,15 @@ struct StagedDetailView: View {
         let columns = wide ? AnyLayout(HStackLayout(alignment: .top, spacing: Space.xxl))
                           : AnyLayout(VStackLayout(alignment: .leading, spacing: Space.l))
         let main = mainColumn(item, geo, wide: wide)
-        let inset = wide ? 0 : min(Space.m, max(0, (geo.size.width - sideWidth) / 2 - layout.gutter))
         let side = sideColumn(item, wide: wide)
             .frame(width: wide ? sideWidth : nil)
             .frame(maxWidth: wide ? nil : .infinity, alignment: .leading)
             .metadataPanel()
-            .padding(.horizontal, inset)
+            .padding(.horizontal, wide ? 0 : layout.detailInset)
         return columns { main; side }
     }
 
-    private var sideWidth: CGFloat { Theme.detailSidebarWidth * min(zoom, 1.2) }
+    private var sideWidth: CGFloat { layout.detailWidth(zoom: zoom) }
 
     /// The item with this page's edits, saved.
     @discardableResult

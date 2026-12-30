@@ -6,34 +6,23 @@ import MemebooruCore
 struct MemeDetailView: View {
     @Environment(Library.self) private var library
     @Environment(\.zoom) private var zoom
-    @State private var meme: Meme
-    @State private var tags: [Tag]
-    private var id: MemeID { meme.id }
-    @State private var generalLine = ""
-    @State private var metaLine = ""
-    @State private var textExact: String
-    @State private var textVerbatim: String
-    @State private var context: String
-    @State private var editingTags = false
+    @Environment(\.archiveLayout) private var archive
+    @Bindable var editor: PostEditor
+    private var tags: [Tag] { editor.tags }
+    private var id: MemeID { editor.id }
     @State private var showOriginal = false
     @State private var keepOriginalOnConvert = true
     @State private var exporting = false
 
-    init(meme: Meme, tags: [Tag]) {
-        _meme = State(initialValue: meme)
-        _tags = State(initialValue: tags)
-        _textExact = State(initialValue: meme.textExact ?? "")
-        _textVerbatim = State(initialValue: meme.textVerbatim ?? "")
-        _context = State(initialValue: meme.context ?? "")
-    }
-
     var body: some View {
-        GeometryReader { geo in
+        let _ = library.threadVersion
+        let meme = editor.saved
+        return GeometryReader { geo in
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(alignment: .leading, spacing: Space.l) {
                         breadcrumb(meme)
-                        columns(geo)
+                        columns(meme, geo)
                     }
                     .pageInsets()
                 }
@@ -51,7 +40,7 @@ struct MemeDetailView: View {
         }
     }
 
-    private func columns(_ geo: GeometryProxy) -> some View {
+    private func columns(_ meme: Meme, _ geo: GeometryProxy) -> some View {
         let wide = geo.size.width >= 760
         let layout = wide ? AnyLayout(HStackLayout(alignment: .top, spacing: Space.xxl))
                           : AnyLayout(VStackLayout(alignment: .leading, spacing: Space.l))
@@ -60,41 +49,36 @@ struct MemeDetailView: View {
             .frame(width: wide ? sideWidth : nil)
             .frame(maxWidth: wide ? nil : .infinity, alignment: .leading)
             .metadataPanel()
+            .padding(.horizontal, wide ? 0 : archive.detailInset)
         return layout { main; side }
     }
 
-    private func editTags() {
-        generalLine = tags.filter { $0.kind == .normal }.map(\.name).joined(separator: " ")
-        metaLine = tags.filter { $0.kind == .meta }.map(\.name).joined(separator: " ")
-        editingTags = true
-    }
-
-    @discardableResult
-    private func saveFields() -> Bool {
-        var m = meme
-        m.textExact = textExact.isEmpty ? nil : textExact
-        m.textVerbatim = textVerbatim.isEmpty ? nil : textVerbatim
-        m.context = context.isEmpty ? nil : context
-        guard library.update(m) else { return false }
-        meme = library.meme(id) ?? meme
-        return true
-    }
-
     private func saveTags() {
-        guard library.setTags(id, normal: generalLine, meta: metaLine) else { return }
-        editingTags = false
-        tags = library.tags(of: id)
+        if library.savePost() { editor.editingTags = false }
     }
 
     // MARK: Main column
 
-    private var sideWidth: CGFloat { Theme.detailSidebarWidth * min(zoom, 1.2) }
+    private var sideWidth: CGFloat { archive.detailWidth(zoom: zoom) }
 
     private func breadcrumb(_ meme: Meme) -> some View {
-        HStack(spacing: Space.xs) {
-            LinkText(text: "← Posts", size: 14, weight: .bold) { library.popDetail() }.accessibilityIdentifier("postBack")
+        FlowLayout(spacing: Space.xs, lineSpacing: Space.s) {
+            LinkText(text: "← " + library.postBackTitle, size: 14, weight: .bold) { library.popDetail() }.accessibilityIdentifier("postBack")
             Text("/").zfont(12).foregroundStyle(Theme.faint)
             LinkText(text: meme.kind.categoryName, size: 12) { library.search(tag: meme.kind.kindTag) }
+            if let position = library.postPosition(id) {
+                Text("· \(position)").zfont(12).foregroundStyle(Theme.muted)
+                    .accessibilityIdentifier("postPosition")
+            }
+            if editor.changed {
+                HStack(spacing: Space.m) {
+                    LinkText(text: "Save changes", size: 12, weight: .bold) { library.savePost() }
+                        .accessibilityIdentifier("savePostChanges")
+                    LinkText(text: "Revert", color: Theme.muted, size: 12) { editor.refresh(editor.saved, tags: editor.tags) }
+                        .accessibilityIdentifier("revertPostChanges")
+                }
+                .padding(.horizontal, Space.xs)
+            }
         }
     }
 
@@ -123,13 +107,15 @@ struct MemeDetailView: View {
         case .audio:
             MediaViewer(meme: meme, showing: shownOriginal(meme)).id(showOriginal)
         case .text, .article:
-            TextField("", text: $textVerbatim, axis: .vertical)
+            TextField("", text: $editor.verbatim, axis: .vertical)
                 .lineLimit(1...)
                 .textFieldStyle(.plain)
                 .zfont(17)
                 .lineSpacing(4)
                 .foregroundStyle(Theme.text)
-                .onSubmit { saveFields() }
+                .onSubmit { library.savePost() }
+                .accessibilityLabel("Post text")
+                .accessibilityIdentifier("postText")
                 .frame(maxWidth: Theme.fieldMaxWidth, alignment: .leading)
                 .padding(.horizontal, Space.xl).padding(.vertical, Space.xl)
                 .background(Theme.paper)
@@ -171,10 +157,8 @@ struct MemeDetailView: View {
                 }.foregroundStyle(Theme.warnInk).frame(minHeight: Space.control)
                 if library.canConvert {
                     GlassButton(title: "Convert to \(target.label)", symbol: "arrow.triangle.2.circlepath", prominent: true) {
-                        library.convertMeme(meme.id, keepOriginal: keepOriginalOnConvert) {
-                            self.meme = library.meme(id) ?? meme
-                            tags = library.tags(of: id)
-                        }
+                        guard library.savePost() else { return }
+                        library.convertMeme(meme.id, keepOriginal: keepOriginalOnConvert)
                     }
                     MBToggle(isOn: $keepOriginalOnConvert, label: "Keep original")
                         .frame(minHeight: Space.control)
@@ -226,22 +210,22 @@ struct MemeDetailView: View {
 
     private var tagsBlock: some View {
         SectionBlock(title: "Tags") {
-            if editingTags {
-                LinkText(text: "Cancel", size: 12) { editingTags = false }
+            if editor.editingTags {
+                LinkText(text: "Cancel", size: 12) { editor.cancelTags() }
                 GlassButton(title: "Save tags", prominent: true) { saveTags() }
             } else {
-                LinkText(text: "Edit", size: 12, action: editTags)
+                LinkText(text: "Edit", size: 12) { editor.editingTags = true }
                     .accessibilityLabel("Edit tags")
+                    .accessibilityIdentifier("editPostTags")
             }
         } content: {
-            if editingTags {
-                TagFields(general: $generalLine, meta: $metaLine, save: saveTags)
+            if editor.editingTags {
+                TagFields(general: $editor.general, meta: $editor.meta, save: saveTags)
             } else if tags.isEmpty {
                 Text("No tags yet.").zfont(12).foregroundStyle(Theme.muted)
             } else {
                 TagLine(tags: tags.filter { $0.kind == .normal } + tags.filter { $0.kind == .meta }) { tag in
                     library.removeTag(id, tag.name)
-                    tags = library.tags(of: id)
                 }
             }
         }
@@ -253,7 +237,7 @@ struct MemeDetailView: View {
         VStack(alignment: .leading, spacing: Space.l) {
             if wide { moreFrom(meme) }
             tagsBlock
-            PostNotes(kind: meme.kind, text: $textExact, verbatim: $textVerbatim, context: $context, save: saveFields)
+            PostNotes(kind: meme.kind, text: $editor.text, verbatim: $editor.verbatim, context: $editor.context, save: library.savePost)
             if !wide {
                 formatBanner(meme)
                 moreFrom(meme)
@@ -283,8 +267,7 @@ struct MemeDetailView: View {
                     if hasTweetMedia(meme) {
                         let asMedia = library.tweetModel(meme, withQuote: false).mediaOnly
                         actionLink(asMedia ? "Show as tweet" : "Show as media only", asMedia ? "text.bubble" : "photo.on.rectangle") {
-                            library.toggleTweetDisplay(meme.id)
-                            self.meme = library.meme(id) ?? meme
+                            if library.savePost() { library.toggleTweetDisplay(meme.id) }
                         }
                         actionLink("Add media as meme", "square.and.arrow.down.on.square") { _ = library.extractTweetMedia(meme.id) }
                     }

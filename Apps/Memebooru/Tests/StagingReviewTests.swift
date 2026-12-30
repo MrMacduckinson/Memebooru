@@ -15,6 +15,8 @@ import MemebooruCore
             #expect(n >= 1 && box.width > 0)
             #expect(used <= available && available - used < CGFloat(n))
             #expect(box.height == layout.tileHeight * zoom)
+            #expect(layout.detailWidth(zoom: zoom) + 2 * layout.detailInset <= available)
+            #expect(layout.detailInset + layout.gutter >= Space.m + Space.xs)
         }
         let columns = layout.grid(pageWidth: page, zoom: 1).columns
         if width <= 390 { #expect(columns == 2) }
@@ -105,6 +107,44 @@ final class AppFixture {
 
 @MainActor
 @Suite(.serialized) struct StagingReviewTests {
+    @Test func undoDiscardRestoresTheLastEditsFromBothDraftEditors() throws {
+        let f = try AppFixture(); defer { f.tearDown() }
+        let l = f.library, a = try f.text("a"), b = try f.text("b")
+        l.go(.staging)
+        l.openStaged = a.id
+        l.stagingEditor?.general = "bird sky"
+        l.stagingEditor?.context = "before discard"
+        l.discardAndAdvance(a)
+        #expect(l.openStaged == b.id)
+        l.undoLast()
+        #expect(try f.staging.get(a.id)?.userTags == ["bird", "sky"])
+        #expect(try f.staging.get(a.id)?.context == "before discard")
+        l.popDetailImmediate()
+        l.toggleStagedRow(b)
+        l.stagingEditor?.general = "-invalid"
+        l.discard(b)
+        #expect(l.errorMessage != nil && l.stagingEditor?.general == "-invalid")
+        #expect(try f.staging.get(b.id) != nil)
+        l.errorMessage = nil
+        l.stagingEditor?.general = "dog"
+        l.discard(b)
+        l.undoLast()
+        #expect(try f.staging.get(b.id)?.userTags == ["dog"])
+    }
+
+    @Test func makingAnotherPictureKeepsOpenDraftEdits() async throws {
+        let f = try AppFixture(); defer { f.tearDown() }
+        let a = try f.picture("one.png"), b = try f.picture("two.png"), draft = try f.text("third")
+        let l = f.library
+        l.go(.staging)
+        l.openStaged = draft.id
+        l.stagingEditor?.context = "unsaved"
+        l.applyComposite(.new([a.id, b.id]), layout: CompositeLayout(.column), order: [0, 1])
+        try await f.eventually("new picture") { l.busy == nil }
+        #expect(l.openStaged != nil && l.openStaged != draft.id)
+        #expect(try f.staging.get(draft.id)?.context == "unsaved")
+    }
+
     @Test func undoTaggingSavesOpenNotesAndRefreshesTheEditor() async throws {
         let f = try AppFixture(); defer { f.tearDown() }
         let a = try f.text("first"), b = try f.text("second")
@@ -377,7 +417,9 @@ final class AppFixture {
         #expect(l.errorMessage != nil && l.openStaged == a.id)
         try f.collection.db.exec("DROP TRIGGER reject_trash")
         l.openStaged = a.id
-        l.openDetail(MemeID())
+        let post = Meme(kind: .text)
+        try f.collection.memes.insert(post)
+        l.openDetail(post.id)
         l.discardAndAdvance(a)
         #expect(l.openStaged == a.id && l.stagedItems.count == 2)
     }
@@ -427,10 +469,15 @@ final class AppFixture {
         let f = try AppFixture(); defer { f.tearDown() }
         let m = Meme(kind: .text)
         try f.collection.memes.insert(m, tags: ["old"])
-        #expect(!f.library.setTags(m.id, normal: "new -bad", meta: ""))
+        f.library.openDetail(m.id)
+        let editor = try #require(f.library.detailStack.last)
+        editor.general = "new -bad"
+        #expect(!f.library.savePost())
         #expect(try f.collection.tags.resolve("new") == nil)
         #expect(f.library.tags(of: m.id).map(\.name) == ["old"])
-        #expect(f.library.setTags(m.id, normal: "new", meta: "year"))
+        editor.general = "new"
+        editor.meta = "year"
+        #expect(f.library.savePost())
         #expect(try f.collection.tags.resolve("year")?.kind == .meta)
         #expect(Set(f.library.tags(of: m.id).map(\.name)) == ["new", "year"])
     }
@@ -450,7 +497,9 @@ final class AppFixture {
     @Test func changingCollectionsClosesThePreviousDetail() throws {
         let f = try AppFixture(); defer { f.tearDown() }
         f.library.selection = MemeID()
-        f.library.detailStack = [MemeID()]
+        let post = Meme(kind: .text)
+        try f.collection.memes.insert(post)
+        f.library.openDetail(post.id)
         f.library.openStaged = "old"
         f.library.stagingSelecting = true
         f.library.stagingSelection = ["old"]
@@ -550,7 +599,9 @@ final class AppFixture {
         f.library.reloadStaging()
         f.library.go(.staging)
         f.library.openStaged = item.id
-        f.library.openDetail(MemeID("some-post"))
+        let post = Meme(kind: .text)
+        try f.collection.memes.insert(post)
+        f.library.openDetail(post.id)
         f.library.popDetailImmediate()
         #expect(f.library.detailStack.isEmpty && f.library.openStaged == item.id)
         f.library.popDetailImmediate()

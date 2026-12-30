@@ -21,6 +21,7 @@ struct DuplicatesView: View {
                 ForEach(library.containments) { ContainmentRow(item: $0) }
             }
         }
+        .disabled(library.busy != nil)
     }
 }
 
@@ -47,12 +48,17 @@ private struct DupThumb: View {
 /// One "A contains B" pair: the larger image, then the crop, with actions.
 struct ContainmentRow: View {
     @Environment(\.zoom) private var zoom
+    @Environment(\.archiveLayout) private var layout
     let item: ContainmentVM
 
     var body: some View {
         ViewThatFits(in: .horizontal) {
-            HStack(spacing: Space.l) { pair; Spacer(minLength: Space.l); buttons }
-            VStack(alignment: .leading, spacing: Space.m) { pair; buttons }
+            HStack(spacing: Space.l) { pair; points; Spacer(minLength: Space.l); HStack(spacing: Space.s) { buttons } }
+            VStack(spacing: Space.m) {
+                pair
+                points
+                FlowLayout(spacing: Space.s, lineSpacing: Space.s) { buttons }
+            }
         }
         .card()
     }
@@ -62,25 +68,26 @@ struct ContainmentRow: View {
             labeled(item.container, "Original")
             Image(systemName: "arrow.right").font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.faint)
             labeled(item.contained, "Crop")
-            Text("\(item.inliers) matching points").zfont(11).foregroundStyle(Theme.muted).fixedSize()
-                .padding(.leading, Space.s)
         }
     }
 
+    private var points: some View {
+        Text("\(item.inliers) matching points").zfont(11).foregroundStyle(Theme.muted)
+    }
+
     private func labeled(_ m: Meme, _ label: String) -> some View {
-        VStack(spacing: Space.s) {
-            DupThumb(meme: m, side: 110 * zoom)
+        let available = layout.width - 2 * (layout.gutter + Space.l + Space.m) - 24
+        return VStack(spacing: Space.s) {
+            DupThumb(meme: m, side: min(110 * zoom, max(0, available / 2)))
             Text(label).zfont(11, .bold).foregroundStyle(Theme.muted)
         }
     }
 
     @Environment(Library.self) private var library
-    private var buttons: some View {
-        HStack(spacing: Space.s) {
-            GlassButton(title: "Delete crop", symbol: "trash", tint: Theme.danger) { library.deleteCrop(item) }
-            GlassButton(title: "Keep both") { library.markContains(item) }
-            GlassButton(title: "Not related") { library.dismissContainment(item) }
-        }
+    @ViewBuilder private var buttons: some View {
+        GlassButton(title: "Keep both") { library.markContains(item) }
+        GlassButton(title: "Not related") { library.dismissContainment(item) }
+        GlassButton(title: "Delete crop", symbol: "trash", tint: Theme.danger) { library.deleteCrop(item) }
     }
 }
 
@@ -92,8 +99,15 @@ struct ClusterRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: Space.m) {
             ViewThatFits(in: .horizontal) {
-                HStack(spacing: Space.m) { clusterTitle; Spacer(minLength: Space.l); clusterButtons }
-                VStack(alignment: .leading, spacing: Space.s) { clusterTitle; clusterButtons }
+                HStack(spacing: Space.m) {
+                    HStack(alignment: .firstTextBaseline, spacing: Space.s) { clusterTitle }
+                    Spacer(minLength: Space.l)
+                    HStack(spacing: Space.s) { clusterButtons }
+                }
+                VStack(alignment: .leading, spacing: Space.s) {
+                    FlowLayout(spacing: Space.s) { clusterTitle }
+                    FlowLayout(spacing: Space.s, lineSpacing: Space.s) { clusterButtons }
+                }
             }
             Rule()
             ScrollView(.horizontal) {
@@ -107,19 +121,15 @@ struct ClusterRow: View {
         .card()
     }
 
-    private var clusterTitle: some View {
-        HStack(alignment: .firstTextBaseline, spacing: Space.s) {
-            Text("\(cluster.members.count) copies").dfont(18).lineLimit(1).fixedSize()
-            Text(cluster.allExact ? "identical files"
-                 : cluster.maxDistance == 0 ? "visually identical"
-                 : "similar, distance ≤ \(cluster.maxDistance)").zfont(12).foregroundStyle(Theme.muted).lineLimit(1).fixedSize()
-        }
+    @ViewBuilder private var clusterTitle: some View {
+        Text("\(cluster.members.count) copies").dfont(18)
+        Text(cluster.allExact ? "identical files"
+             : cluster.maxDistance == 0 ? "visually identical"
+             : "similar, distance ≤ \(cluster.maxDistance)").zfont(12).foregroundStyle(Theme.muted)
     }
-    private var clusterButtons: some View {
-        HStack(spacing: Space.s) {
-            GlassButton(title: "All variants") { library.markVariants(cluster) }
-            GlassButton(title: "Not duplicates") { library.dismiss(cluster) }
-        }
+    @ViewBuilder private var clusterButtons: some View {
+        GlassButton(title: "All variants") { library.markVariants(cluster) }
+        GlassButton(title: "Not duplicates") { library.dismiss(cluster) }
     }
 
     @ViewBuilder private func member(_ id: MemeID) -> some View {
