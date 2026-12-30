@@ -175,22 +175,37 @@ public final class StagingArea: @unchecked Sendable {
 
     @discardableResult
     public func update(_ item: StagedItem) throws -> Bool {
-        try db.sync {
+        try db.transaction {
+            let current = try db.scalarString("SELECT user_tags FROM staged WHERE id = ?", [item.id])
+            let tags = Self.json(item.userTags)
             try db.run(
                 "UPDATE staged SET text_exact=?, text_verbatim=?, context=?, payload=?, suggested_tags=?, user_tags=?, kind=?, convert=?, keep_original=? WHERE id=?",
                 [item.textExact, item.textVerbatim, item.context, try item.payload.encodeJSON(),
-                 Self.json(item.suggestedTags), Self.json(item.userTags), item.kind.rawValue,
+                 Self.json(item.suggestedTags), tags, item.kind.rawValue,
                  item.convert.map { $0 ? 1 : 0 }, item.keepOriginal.map { $0 ? 1 : 0 }, item.id])
-            return db.changes == 1
+            guard db.changes == 1 else { return false }
+            if let current, current != tags {
+                let old = try JSONDecoder().decode([String].self, from: Data(current.utf8))
+                if !Set(old).isSubset(of: item.userTags) {
+                    try collection.undo.forgetRemovedTags(on: item.id, keeping: item.userTags)
+                }
+            }
+            return true
         }
     }
 
     /// Append general tags to a selection of drafts, returning the number changed.
     @discardableResult
     public func addTags(_ tags: [String], to ids: [String]) throws -> Int {
-        guard !ids.isEmpty, !tags.isEmpty else { return 0 }
+        try addTagsWithUndo(tags, to: ids)?.count ?? 0
+    }
+
+    /// Return the exact history step before another writer can add a new one.
+    public func addTagsWithUndo(_ tags: [String], to ids: [String]) throws -> UndoLog.Batch? {
+        guard !ids.isEmpty, !tags.isEmpty else { return nil }
         let names = Self.ordered(try tags.map(TagName.normalize))
         return try db.transaction {
+            let batch = try collection.undo.begin(kind: "stage_tags", summary: "Add tags")
             var changed = 0
             let decoder = JSONDecoder()
             for id in Self.ordered(ids) {
@@ -205,10 +220,31 @@ public final class StagingArea: @unchecked Sendable {
                 guard !extra.isEmpty else { continue }
                 try db.run("UPDATE staged SET user_tags = ? WHERE id = ?", [Self.json(user + extra), id])
                 guard db.changes == 1 else { throw CollectionError("Could not save draft tags.") }
+                let change = UndoLog.TagAddition(id: id, tags: extra)
+                try collection.undo.record(batch, op: "stage_tags", data: change.encoded())
                 changed += 1
             }
-            return changed
+            try collection.undo.finish(batch, summary: "Added tags to \(changed) draft\(changed == 1 ? "" : "s")")
+            guard changed > 0 else { return nil }
+            guard let result = try collection.undo.lastUndoable(), result.id == batch, result.count == changed else {
+                throw CollectionError("Could not save tag history.")
+            }
+            return result
         }
+    }
+
+    /// Only remove the tags added by this entry. Notes, meta tags and later edits stay intact.
+    func undoTags(_ change: UndoLog.TagAddition) throws {
+        let sql = "SELECT user_tags FROM staged WHERE id = ? AND parent_id IS NULL"
+        guard let user = try db.first(sql, [change.id], { row in
+            row.isNull(0) ? [] : try JSONDecoder().decode([String].self, from: row.data(0))
+        }) else {
+            throw CollectionError("A draft is no longer in Staging. Undo the other drafts individually in History.")
+        }
+        let kept = user.filter { !change.tags.contains($0) }
+        guard kept != user else { return }
+        try db.run("UPDATE staged SET user_tags = ? WHERE id = ?", [Self.json(kept), change.id])
+        guard db.changes == 1 else { throw CollectionError("Could not undo draft tags.") }
     }
 
     // MARK: - Duplicates

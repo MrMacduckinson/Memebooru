@@ -3,6 +3,105 @@ import Testing
 @testable import MemebooruCore
 
 @Suite struct StagingTests {
+    @Test func undoTaggingOneDraftThenTheRestAfterRestart() throws {
+        let t = try TempCollection(), c = t.collection, s = c.staging
+        var a = try s.add(text: "first", source: "test", extraTags: ["meta"])
+        a.userTags = ["Blue", "earlier"]
+        try s.update(a)
+        var b = try s.add(text: "second", source: "test")
+        #expect(try s.addTags(["Blue", "cat", "meta"], to: [a.id, a.id, b.id]) == 2)
+        #expect(try s.addTags(["cat"], to: [a.id, b.id]) == 0)
+        let undo = try #require(try c.undo.lastUndoable())
+        #expect(undo.count == 2 && undo.kind == "stage_tags")
+        #expect(try c.undo.allBatches().count == 1)
+        a.context = "edited later"
+        a.suggestedTags.append("later")
+        a.userTags += ["cat", "later_tag"]
+        try s.update(a)
+        b.textVerbatim = "edited text"
+        b.userTags = ["blue", "meta", "separate"]
+        try s.update(b)
+        let reopened = try Collection.open(at: t.url)
+        let entries = try reopened.undo.entries(of: undo.id)
+        let first = try #require(entries.first)
+        try reopened.undo.restoreEntry(first.id)
+        a.userTags = ["Blue", "earlier", "later_tag"]
+        #expect(try reopened.staging.get(a.id) == a)
+        #expect(try reopened.staging.get(b.id) == b)
+        #expect(try reopened.undo.entries(of: undo.id).map(\.undone) == [true, false])
+        a.userTags.append("cat")
+        try reopened.staging.update(a)
+        #expect(try reopened.undoLast() == undo.summary)
+        b.userTags = ["separate"]
+        #expect(try reopened.staging.get(a.id) == a)
+        #expect(try reopened.staging.get(b.id) == b)
+        #expect(try reopened.undo.lastUndoable() == nil)
+    }
+
+    @Test func undoTaggingKeepsATagRemovedAndReappliedByHand() throws {
+        let t = try TempCollection(), c = t.collection, s = c.staging
+        var a = try s.add(text: "first", source: "test")
+        try s.addTags(["cat", "dog"], to: [a.id])
+        a.userTags = ["dog"]
+        try s.update(a)
+        a.userTags.append("cat")
+        try s.update(a)
+        try c.undoLast()
+        #expect(try s.get(a.id)?.userTags == ["cat"])
+        try s.addTags(["green"], to: [a.id])
+        a.userTags = []
+        try s.update(a)
+        #expect(try c.undo.lastUndoable() == nil)
+    }
+
+    @Test func malformedTagsAndFailedWritesDoNotConsumeHistory() throws {
+        let t = try TempCollection(), c = t.collection, s = c.staging
+        let a = try s.add(text: "first", source: "test")
+        let batch = try #require(try s.addTagsWithUndo(["cat"], to: [a.id]))
+        try c.db.run("UPDATE staged SET user_tags = 'broken' WHERE id = ?", [a.id])
+        #expect(throws: DecodingError.self) { try c.undoLast() }
+        #expect(try c.undo.lastUndoable() == batch)
+        #expect(try c.db.scalarString("SELECT user_tags FROM staged WHERE id = ?", [a.id]) == "broken")
+        try c.db.run("UPDATE staged SET user_tags = ? WHERE id = ?", ["[\"cat\"]", a.id])
+        try c.db.exec("""
+            CREATE TEMP TRIGGER reject_update BEFORE UPDATE OF user_tags ON staged
+            BEGIN SELECT RAISE(IGNORE); END
+            """)
+        #expect(try !s.update(a))
+        #expect(throws: CollectionError.self) { try c.undoLast() }
+        #expect(try c.undo.lastUndoable() == batch)
+        #expect(try s.get(a.id)?.userTags == ["cat"])
+    }
+
+    @Test func unavailableDraftDoesNotConsumeTagUndoOrPartiallyChangeOthers() throws {
+        let t = try TempCollection(), c = t.collection, s = c.staging
+        let a = try s.add(text: "first", source: "test"), b = try s.add(text: "second", source: "test")
+        try s.addTags(["cat"], to: [a.id, b.id])
+        let batch = try #require(try c.undo.lastUndoable())
+        let post = try s.commit(a.id)
+        #expect(throws: CollectionError.self) { try c.undoLast() }
+        #expect(try s.get(b.id)?.userTags == ["cat"])
+        #expect(try c.undo.lastUndoable() == batch)
+        let entries = try c.undo.entries(of: batch.id)
+        #expect(entries.map(\.undone) == [false, false])
+        try c.undo.restoreEntry(try #require(entries.last).id)
+        #expect(try s.get(b.id) == b)
+        #expect(try c.memes.tags(of: post.id).contains { $0.name == "cat" })
+    }
+
+    @Test func failingToRecordTagUndoLeavesNoChanges() throws {
+        let t = try TempCollection(), c = t.collection, s = c.staging
+        let a = try s.add(text: "first", source: "test"), b = try s.add(text: "second", source: "test")
+        try c.db.exec("""
+            CREATE TEMP TRIGGER reject_second BEFORE INSERT ON undo_entry
+            WHEN (SELECT count(*) FROM undo_entry) > 0 BEGIN SELECT RAISE(ABORT, 'reject undo'); END
+            """)
+        #expect(throws: DatabaseError.self) { try s.addTags(["cat"], to: [a.id, b.id]) }
+        #expect(try s.get(a.id) == a)
+        #expect(try s.get(b.id) == b)
+        #expect(try c.undo.allBatches().isEmpty)
+    }
+
     @Test func addTagsOnlyChangesSelectedDraftsOnce() throws {
         let t = try TempCollection(), c = t.collection, staging = c.staging
         var a = try staging.add(text: "first", source: "test", context: "note", extraTags: ["Source"])

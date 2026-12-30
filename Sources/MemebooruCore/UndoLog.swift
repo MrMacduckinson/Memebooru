@@ -19,6 +19,19 @@ public final class UndoLog: @unchecked Sendable {
         public let undone: Bool
         /// The meme this entry restores, when it references one directly (for a preview thumbnail).
         public var memeID: String? { (op == "delete_meme" || op == "create_meme") ? data : nil }
+        public var tagAddition: TagAddition? {
+            guard op == "stage_tags", let data else { return nil }
+            return try? JSONDecoder().decode(TagAddition.self, from: Data(data.utf8))
+        }
+    }
+
+    public struct TagAddition: Codable, Sendable {
+        public let id: String
+        public var tags: [String]
+
+        func encoded() throws -> String {
+            String(decoding: try JSONEncoder().encode(self), as: UTF8.self)
+        }
     }
 
     private let db: Database
@@ -39,6 +52,25 @@ public final class UndoLog: @unchecked Sendable {
 
     func record(_ batch: Int64, op: String, data: String?) throws {
         try db.run("INSERT INTO undo_entry(batch_id, op, data) VALUES (?,?,?)", [batch, op, data])
+        guard db.changes == 1 else { throw CollectionError("Could not record this action in History.") }
+    }
+
+    /// Once the user removes a tag, a later re-add belongs to the new edit.
+    func forgetRemovedTags(on id: String, keeping tags: [String]) throws {
+        let rows = try db.query("""
+            SELECT id, batch_id, data FROM undo_entry
+            WHERE op = 'stage_tags' AND undone = 0 AND json_valid(data) AND json_extract(data, '$.id') = ?
+            """, [id]) { ($0.int64(0), $0.int64(1), try JSONDecoder().decode(TagAddition.self, from: $0.data(2))) }
+        for (entry, batch, original) in rows {
+            var change = original
+            change.tags.removeAll { !tags.contains($0) }
+            if change.tags.isEmpty {
+                try markUndone(entry, in: batch)
+            } else if change.tags != original.tags {
+                try db.run("UPDATE undo_entry SET data = ? WHERE id = ?", [try change.encoded(), entry])
+                guard db.changes == 1 else { throw CollectionError("Could not update tag history.") }
+            }
+        }
     }
 
     /// Finalize a batch's summary + count, or delete it if empty.
@@ -84,6 +116,7 @@ public final class UndoLog: @unchecked Sendable {
 
     public func undo(_ batchID: Int64) throws {
         try collection.staging.fileTransaction { files in
+            guard try isPending(batchID) else { return }
             // reverse order; skip entries already restored individually
             let entries = try db.query("SELECT id, op, data FROM undo_entry WHERE batch_id = ? AND undone = 0 ORDER BY id DESC", [batchID]) {
                 ($0.int64("id"), $0.string("op"), $0.optString("data"))
@@ -101,16 +134,32 @@ public final class UndoLog: @unchecked Sendable {
         try collection.staging.fileTransaction { files in
             guard let e = try db.first("SELECT batch_id, op, data, undone FROM undo_entry WHERE id = ?", [entryID], {
                 (batch: $0.int64("batch_id"), op: $0.string("op"), data: $0.optString("data"), undone: $0.int("undone") != 0)
-            }), !e.undone else { return }
+            }), !e.undone, try isPending(e.batch) else { return }
             try apply(op: e.op, data: e.data, batchID: e.batch, files: &files)
-            try db.run("UPDATE undo_entry SET undone = 1 WHERE id = ?", [entryID])
-            let remaining = try db.scalarInt("SELECT count(*) FROM undo_entry WHERE batch_id = ? AND undone = 0", [e.batch])
-            if remaining == 0 { try db.run("UPDATE undo_batch SET undone = 1 WHERE id = ?", [e.batch]) }
+            try markUndone(entryID, in: e.batch)
         }
+    }
+
+    private func markUndone(_ entry: Int64, in batch: Int64) throws {
+        try db.run("UPDATE undo_entry SET undone = 1 WHERE id = ?", [entry])
+        guard db.changes == 1 else { throw CollectionError("Could not update History.") }
+        try db.run("""
+            UPDATE undo_batch SET undone = 1 WHERE id = ?
+            AND NOT EXISTS (SELECT 1 FROM undo_entry WHERE batch_id = ? AND undone = 0)
+            """, [batch, batch])
+    }
+
+    private func isPending(_ id: Int64) throws -> Bool {
+        guard let count = try db.first("SELECT count FROM undo_batch WHERE id = ? AND undone = 0", [id], { $0.int(0) }) else { return false }
+        guard count > 0 else { throw CollectionError("This action hasn't finished yet.") }
+        return true
     }
 
     private func apply(op: String, data: String?, batchID: Int64, files: inout StagingArea.FileChanges) throws {
         switch op {
+        case "stage_tags":
+            guard let data else { throw CollectionError("Missing draft tag history.") }
+            try collection.staging.undoTags(JSONDecoder().decode(TagAddition.self, from: Data(data.utf8)))
         case "create_meme":                              // undo a creation → soft delete
             if let id = data { try collection.memes.delete(MemeID(id)) }
         case "delete_meme":                              // undo a deletion → restore
@@ -121,7 +170,7 @@ public final class UndoLog: @unchecked Sendable {
             try collection.staging.restore(item, fromTrash: batchID, files: &files)
         case "stage_created":                            // undo a combine / split → drop what it made
             if let id = data { try collection.staging.discard(id, files: &files) }
-        default: break
+        default: throw CollectionError("This version cannot undo that action.")
         }
     }
 }

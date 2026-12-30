@@ -105,6 +105,89 @@ final class AppFixture {
 
 @MainActor
 @Suite(.serialized) struct StagingReviewTests {
+    @Test func undoTaggingSavesOpenNotesAndRefreshesTheEditor() async throws {
+        let f = try AppFixture(); defer { f.tearDown() }
+        let a = try f.text("first"), b = try f.text("second")
+        let l = f.library
+        l.go(.staging)
+        l.stagingSelecting = true
+        l.selectShown()
+        #expect(await l.addTagsToSelection("cat dog"))
+        #expect(l.lastUndoLabel == "Added tags to 2 drafts" && l.notice == nil)
+        let batch = try #require(l.undoBatches.first)
+        #expect(await l.addTagsToSelection("DOG"))
+        #expect(l.undoBatches == [batch] && l.notice != nil)
+        l.stagingSelecting = false
+        l.openStaged = a.id
+        l.stagingEditor?.general = "cat dog later"
+        l.stagingEditor?.context = "keep this"
+        l.busy = "Saving…"
+        l.undoLast()
+        #expect(try f.staging.get(b.id)?.userTags == ["cat", "dog"])
+        l.busy = nil
+        l.undoLast()
+        #expect(l.lastUndoLabel == nil && l.undoBatches.first?.undone == true)
+        #expect(l.stagingEditor?.general == "later" && l.stagingEditor?.context == "keep this")
+        l.popDetailImmediate()
+        #expect(try f.staging.get(a.id)?.userTags == ["later"])
+        #expect(try f.staging.get(a.id)?.context == "keep this")
+        #expect(try f.staging.get(b.id) == b)
+    }
+
+    @Test func undoStripCanOnlyUndoTheOperationItShows() async throws {
+        let f = try AppFixture(); defer { f.tearDown() }
+        let a = try f.text("one"), b = try f.text("two")
+        let l = f.library
+        l.go(.staging)
+        l.stagingSelecting = true
+        l.toggleSelected(a)
+        #expect(await l.addTagsToSelection("first"))
+        try f.staging.addTags(["second"], to: [b.id])
+        l.go(.history)
+        l.undoLast()
+        #expect(try f.staging.get(a.id) == a)
+        #expect(try f.staging.get(b.id)?.userTags == ["second"])
+        #expect(l.undoBatches.map(\.undone) == [false, true])
+        l.undoLast()
+        #expect(try f.staging.get(b.id)?.userTags == ["second"])
+    }
+
+    @Test func discardingLastDraftLeavesSelectionMode() throws {
+        let f = try AppFixture(); defer { f.tearDown() }
+        let a = try f.text("only")
+        let l = f.library
+        l.go(.staging)
+        l.stagingSelecting = true
+        l.discard(a)
+        #expect(l.stagedItems.isEmpty && !l.stagingSelecting)
+    }
+
+    @Test func historyShowsIndividualChangesAndClosesWhenRemovedManually() async throws {
+        let f = try AppFixture(); defer { f.tearDown() }
+        var a = try f.text("already tagged")
+        a.userTags = ["cat"]
+        try f.staging.update(a)
+        let b = try f.text("new")
+        let l = f.library
+        l.go(.staging)
+        l.stagingSelecting = true
+        l.selectShown()
+        #expect(await l.addTagsToSelection("cat dog"))
+        let batch = try #require(l.undoBatches.first)
+        let entries = l.undoEntries(of: batch.id)
+        #expect(entries.first(where: { $0.draft?.id == a.id })?.tags == ["dog"])
+        let second = try #require(entries.first(where: { $0.draft?.id == b.id }))
+        #expect(second.tags == ["cat", "dog"])
+        l.restoreUndoEntry(second.id)
+        #expect(l.undoEntries(of: batch.id).first(where: { $0.id == second.id })?.entry.undone == true)
+        l.openStaged = a.id
+        l.stagingEditor?.general = "cat"
+        l.popDetailImmediate()
+        #expect(l.undoBatches.first?.undone == true)
+        #expect(try f.staging.get(a.id) == a)
+        #expect(try f.staging.get(b.id) == b)
+    }
+
     @Test func selectAllKeepsOrderAndTaggingIsLimitedToTheseDrafts() async throws {
         let f = try AppFixture(); defer { f.tearDown() }
         let a = try f.text("apple"), b = try f.text("apple tree"), hidden = try f.text("pear")

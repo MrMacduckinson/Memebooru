@@ -180,6 +180,39 @@ final class MemebooruUITests: XCTestCase {
         waitText("pageSubtitle", "1 of 5")
         XCTAssertEqual(stagedCells.count, 1)
         XCTAssertTrue(stagedCell("frog-gamma").exists)
+        el("undoButton").click()
+        waitText("pageSubtitle", "0 of 5")
+        waitGone(el("undoButton"), "tag undo strip closed")
+    }
+
+    func testHistoryUndoesTagsPerDraftAndAsABatchAfterRelaunch() throws {
+        let collection = try SeededCollection.make { s in
+            let first = try s.picture("first", pattern: 1, tags: ["cat"])
+            let second = try s.text("second")
+            try s.staging.addTags(["cat", "dog"], to: [first.id, second.id])
+        }
+        launch(collection)
+        XCTAssertFalse(el("undoButton").exists)
+        el("nav.History").click()
+        el("history.expand").click()
+        wait("two drafts with tag undo") { all("history.undoTags").count == 2 }
+        el("history.undoTags").click()
+        wait("one draft left") { all("history.undoTags").count == 1 && all("history.tagUndone").count == 1 }
+        goToStaging()
+        type("dog", into: el("stagingFilter"))
+        waitText("pageSubtitle", "1 of 2")
+        XCTAssertTrue(stagedCell("second").exists)
+        app.terminate()
+        launch(collection)
+        el("nav.History").click()
+        el("history.expand").click()
+        wait("per-draft undo persisted") { all("history.undoTags").count == 1 }
+        app.buttons["Undo tags"].firstMatch.click()
+        wait("all entries updated") { all("history.tagUndone").count == 2 }
+        goToStaging()
+        type("cat", into: el("stagingFilter"), replacing: true)
+        waitText("pageSubtitle", "1 of 2")
+        XCTAssertTrue(stagedCell("first").exists)
     }
 
     func testCommitCleanConfirmsOnlyShownItemsAndHistoryCanUndo() throws {

@@ -16,7 +16,7 @@ enum UITesting {
         nil
         #endif
     }()
-    static let unitTests = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+    static let unitTests = collection == nil && Collection.isTestProcess
     static var active: Bool { collection != nil || unitTests }
 }
 
@@ -138,7 +138,10 @@ final class Library {
     private(set) var busyCancellable = false
     private var activeTask: Task<Void, Never>?
     private var wayback: WaybackWorker?
-    var lastUndoLabel: String?
+    var undoBar: UndoLog.Batch?
+    var lastUndoLabel: String? { undoBar?.summary }
+    var canUndo: Bool { busy == nil && activeTask == nil && committing.isEmpty }
+    private var committing: Set<String> = []
     private(set) var waybackPending = 0
     /// Set while archive.org is refusing (429s): when the next try is due.
     private(set) var waybackRetryAt: Date?
@@ -190,7 +193,6 @@ final class Library {
     // Caches filled while views draw: not observed, or every fill would redraw every view.
     @ObservationIgnored private var aspectCache: [MemeID: CGFloat] = [:]
     @ObservationIgnored var extrasCache: [String: [StagedExtra]] = [:]
-    @ObservationIgnored private var committing: Set<String> = []
     @ObservationIgnored private var shownStagedCache: (kind: MemeKind?, filter: String, items: [StagedItem])?
 
     // MARK: - Open
@@ -244,7 +246,7 @@ final class Library {
             stagedItems = []
             committing.removeAll()
             busy = nil
-            lastUndoLabel = nil
+            dismissUndo()
             notice = nil
             noticeAction = nil
             compositeEditor = nil
@@ -258,7 +260,7 @@ final class Library {
             reloadAll()
             if !UITesting.active { sync.attach(c) }   // UI tests stay off the network
             c.staging.pruneTrash()
-            refreshUndo()
+            reloadUndoHistory()
             startWayback()
             fillStagedMediaSizes()
         } catch { errorMessage = "\(error)" }
@@ -520,10 +522,10 @@ final class Library {
     func delete(_ id: MemeID) -> Bool {
         guard let collection else { return false }
         do {
-            lastUndoLabel = try collection.deleteMeme(id)
+            let summary = try collection.deleteMeme(id)
             results.removeAll { $0.id == id }
             if selection == id { selection = nil }
-            refreshUndo()
+            showUndo(summary)
             return true
         } catch { errorMessage = "\(error)"; return false }
     }
@@ -603,32 +605,59 @@ final class Library {
 
     // MARK: - Undo (persists across restarts)
 
-    /// The undo bar is a transient toast for an action done in THIS session — it must not reappear on
-    /// launch just because old deletes sit in the history. So we only refresh the history list here and
-    /// never revive the label from `lastUndoable()`.
-    func refreshUndo() { reloadUndoHistory() }
-    func dismissUndo() { lastUndoLabel = nil }
+    /// Pin the strip to this action. Opening History must never silently retarget it.
+    func showUndo(_ summary: String) {
+        reloadUndoHistory()
+        undoBar = undoBatches.first.flatMap { !$0.undone && $0.summary == summary ? $0 : nil }
+    }
+    func dismissUndo() { undoBar = nil }
 
     // MARK: - Undo history (Recently deleted)
 
     /// Batch list only (cheap). Item previews are loaded per-batch when a row is expanded.
     private(set) var undoBatches: [UndoLog.Batch] = []
 
-    func reloadUndoHistory() { undoBatches = (try? collection?.undo.allBatches()) ?? [] }
+    func reloadUndoHistory() {
+        do { undoBatches = try collection?.undo.allBatches() ?? [] }
+        catch { undoBatches = []; errorMessage = "\(error)" }
+        if let id = undoBar?.id, !undoBatches.contains(where: { $0.id == id && !$0.undone }) { dismissUndo() }
+    }
 
     /// The reversible items of a batch, each paired with its (soft-deleted) meme for a preview thumbnail.
     func undoEntries(of batchID: Int64) -> [UndoEntryVM] {
         guard let c = collection else { return [] }
-        return ((try? c.undo.entries(of: batchID)) ?? []).map { e in
-            UndoEntryVM(entry: e, meme: e.memeID.flatMap { try? c.memes.get(MemeID($0)) })
-        }
+        do {
+            let entries = try c.undo.entries(of: batchID)
+            let drafts = entries.first?.op == "stage_tags" ? Dictionary(uniqueKeysWithValues: stagedItems.map { ($0.id, $0) }) : [:]
+            return try entries.map { e in
+                let addition = e.tagAddition
+                return UndoEntryVM(entry: e, meme: try e.memeID.flatMap { try c.memes.get(MemeID($0)) },
+                                   draft: addition.flatMap { drafts[$0.id] }, tags: addition?.tags)
+            }
+        } catch { errorMessage = "\(error)"; return [] }
     }
 
     func restoreUndoEntry(_ entryID: Int64) {
-        do { try collection?.undo.restoreEntry(entryID); dismissUndo(); reloadAll(); refreshUndo() } catch { errorMessage = "\(error)" }
+        performUndo { try $0.restoreEntry(entryID) }
     }
     func restoreUndoBatch(_ batchID: Int64) {
-        do { try collection?.undo.undo(batchID); dismissUndo(); reloadAll(); refreshUndo() } catch { errorMessage = "\(error)" }
+        performUndo { try $0.undo(batchID) }
+    }
+    func undoLast() {
+        if let batch = undoBar { restoreUndoBatch(batch.id) }
+    }
+
+    private func performUndo(_ action: (UndoLog) throws -> Void) {
+        guard let collection, canUndo, finishStagedEditing(keepOpen: true) else { return }
+        do {
+            try action(collection.undo)
+            dismissUndo()
+            reloadAll()
+            reloadUndoHistory()
+            if let editor = stagingEditor, let item = stagedItems.first(where: { $0.id == editor.id }) {
+                editor.refresh(item)
+            }
+        } catch { errorMessage = "\(error)" }
     }
 
     /// Pausing keeps the queue: resuming carries on with the same tweets.
@@ -662,9 +691,6 @@ final class Library {
         if !detailStack.isEmpty { detailStack.removeLast() }
         else if finishStagedEditing() { openStaged = nil }
     }
-    func undoLast() {
-        do { _ = try collection?.undoLast(); lastUndoLabel = nil; refreshUndo(); reloadAll() } catch { errorMessage = "\(error)" }
-    }
 
     // MARK: - Wayback background worker
 
@@ -691,7 +717,7 @@ final class Library {
         guard let c = collection, let staging, !items.isEmpty, activeTask == nil, busy == nil else { return }
         busy = skipDuplicates ? "Checking for duplicates…" : "Committing…"
         busyCancellable = true
-        lastUndoLabel = nil
+        dismissUndo()
         let analyzer = analyzer
         activeTask = Task.detached {
             let result = Result { () -> String? in
@@ -717,9 +743,10 @@ final class Library {
             await MainActor.run {
                 self.busy = nil; self.busyCancellable = false; self.activeTask = nil
                 guard self.collection === c else { return }
+                self.reloadAll()
                 switch result {
                 case .success(let label?):
-                    self.lastUndoLabel = label
+                    self.showUndo(label)
                     if !Task.isCancelled { self.stagingSelecting = false }
                 case .success(nil) where !Task.isCancelled:
                     self.notice = "All matches have possible duplicates. Nothing was committed."
@@ -727,7 +754,7 @@ final class Library {
                 case .success(nil), .failure(is CancellationError): break
                 case .failure(let e): self.errorMessage = "\(e)"
                 }
-                self.reloadAll(); self.refreshUndo()
+                if self.undoBar == nil { self.reloadUndoHistory() }
             }
         }
     }
@@ -741,8 +768,8 @@ final class Library {
     private func discard(_ items: [StagedItem]) -> Bool {
         guard let c = collection, !items.isEmpty else { return false }
         do {
-            lastUndoLabel = try c.discardStaged(items)
-            reloadStaging(); refreshUndo()
+            let summary = try c.discardStaged(items)
+            reloadStaging(); showUndo(summary)
             return true
         } catch { errorMessage = "\(error)"; return false }
     }
@@ -750,7 +777,7 @@ final class Library {
         guard let c = collection else { return }
         let ids = (try? c.search.search("tweet", limit: 100_000).memes.filter { $0.kind == .tweet }.map(\.id)) ?? []
         guard !ids.isEmpty else { errorMessage = "No tweets to delete."; return }
-        do { lastUndoLabel = try c.deleteMemes(ids, label: "Delete \(ids.count) tweets"); reloadAll(); refreshUndo() }
+        do { showUndo(try c.deleteMemes(ids, label: "Delete \(ids.count) tweets")); reloadAll() }
         catch { errorMessage = "\(error)" }
     }
 
@@ -824,7 +851,10 @@ final class Library {
                 return updated
             }
             editor.refresh(edited)
-            if edited != item { reloadStaging() }
+            if edited != item {
+                reloadStaging()
+                if edited.userTags != item.userTags { reloadUndoHistory() }
+            }
             return edited
         } catch { errorMessage = "\(error)"; return nil }
     }
@@ -1237,6 +1267,8 @@ struct ContainmentVM: Identifiable {
 struct UndoEntryVM: Identifiable {
     let entry: UndoLog.Entry
     let meme: Meme?
+    let draft: StagedItem?
+    let tags: [String]?
     var id: Int64 { entry.id }
 }
 

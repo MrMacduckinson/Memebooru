@@ -112,7 +112,7 @@ public final class Collection: @unchecked Sendable {
     }
 
     /// swift test / xctest / Xcode test hosts.
-    static var isTestProcess: Bool {
+    public static var isTestProcess: Bool {
         let p = ProcessInfo.processInfo
         if p.environment["XCTestConfigurationFilePath"] != nil || p.environment["XCTestSessionIdentifier"] != nil { return true }
         let name = p.processName.lowercased()

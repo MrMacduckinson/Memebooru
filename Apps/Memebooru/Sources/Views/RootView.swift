@@ -509,8 +509,10 @@ struct UndoBar: View {
             }.buttonStyle(.plain).linkPointer().help("Open history to review and restore items")
             Spacer()
             GlassButton(title: "Undo") { library.undoLast() }.accessibilityIdentifier("undoButton")
+                .disabled(!library.canUndo)
             Button { library.dismissUndo() } label: { Image(systemName: "xmark").font(.system(size: 10, weight: .bold)).foregroundStyle(Theme.muted) }
                 .buttonStyle(.plain).linkPointer()
+                .accessibilityLabel("Dismiss undo")
         }
         .padding(.horizontal, Space.l).padding(.vertical, Space.s)
         .background(Theme.surfaceSunk)

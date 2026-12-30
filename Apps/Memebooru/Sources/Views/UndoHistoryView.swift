@@ -1,9 +1,7 @@
 import SwiftUI
 import MemebooruCore
 
-/// "Recently deleted" — the full undo history. Every delete/discard is a batch; expand one to see each
-/// removed item with a preview, and restore items one by one or the whole batch. Spans all past actions,
-/// not just the last.
+/// Expand an action to review its drafts or posts and undo individual changes.
 struct UndoHistoryView: View {
     @Environment(Library.self) private var library
 
@@ -12,13 +10,13 @@ struct UndoHistoryView: View {
             PageHeader(title: "History", subtitle: plural(library.undoBatches.count, "action")) { EmptyView() }
             if library.undoBatches.isEmpty {
                 EmptyState(icon: "clock.arrow.circlepath", title: "No history yet",
-                           subtitle: "Deletes and discards are recorded here item by item, and can be restored — even after a restart.")
+                           subtitle: "Review tag changes, commits and deletions here, even after a restart.")
             }
             ForEach(library.undoBatches) { batch in
                 UndoBatchRow(batch: batch)
-                    .disabled(library.busy != nil)
             }
         }
+        .id(library.collection?.url)
     }
 }
 
@@ -32,7 +30,14 @@ private struct UndoBatchRow: View {
     private var date: String {
         Date(timeIntervalSince1970: Double(batch.createdAt) / 1000).formatted(date: .abbreviated, time: .shortened)
     }
-    private var restorable: Int { items.filter { !$0.entry.undone }.count }
+    private var restores: Bool { batch.kind == "delete" || batch.kind == "discard" }
+    private var action: String {
+        switch batch.kind {
+        case "commit": "Undo commit"
+        case "stage_tags": "Undo tags"
+        default: restores ? "Restore all" : "Undo all"
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: Space.m) {
@@ -40,6 +45,13 @@ private struct UndoBatchRow: View {
             if expanded {
                 if items.isEmpty {
                     Text("No previewable items in this action.").zfont(12).foregroundStyle(Theme.muted)
+                } else if batch.kind == "stage_tags" {
+                    LazyVStack(spacing: Space.m) {
+                        ForEach(items) { item in
+                            Rule()
+                            tagRow(item)
+                        }
+                    }
                 } else {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 104 * zoom, maximum: 104 * zoom), spacing: Space.l, alignment: .top)],
                               alignment: .leading, spacing: Space.l) {
@@ -49,27 +61,65 @@ private struct UndoBatchRow: View {
             }
         }
         .card()
+        .onChange(of: library.stagingVersion) { if expanded { reload() } }
     }
 
     private var header: some View {
         HStack(spacing: Space.m) {
-            Image(systemName: expanded ? "chevron.down" : "chevron.right").font(.system(size: 11, weight: .bold)).foregroundStyle(Theme.muted)
-                .frame(width: 14)
-            VStack(alignment: .leading, spacing: Space.xs / 2) {
-                Text(batch.summary).zfont(13, .bold).foregroundStyle(Theme.link).lineLimit(1)
-                Text("\(batch.count) item\(batch.count == 1 ? "" : "s") · \(date)").zfont(11).foregroundStyle(Theme.muted)
-            }
-            Spacer()
-            if batch.undone {
-                Text(batch.kind == "commit" ? "undone" : "restored").zfont(12).foregroundStyle(Theme.meta)
-            } else {
-                GlassButton(title: batch.kind == "commit" ? "Undo commit" : "Restore all", symbol: "arrow.uturn.backward") {
-                    library.restoreUndoBatch(batch.id); reload()
+            Button { expanded.toggle(); reload() } label: {
+                HStack(spacing: Space.m) {
+                    Image(systemName: expanded ? "chevron.down" : "chevron.right").font(.system(size: 11, weight: .bold))
+                        .foregroundStyle(Theme.muted).frame(width: 14)
+                    VStack(alignment: .leading, spacing: Space.xs / 2) {
+                        Text(batch.summary).zfont(13, .bold).foregroundStyle(Theme.link).lineLimit(2)
+                        Text(date).zfont(11).foregroundStyle(Theme.muted)
+                    }
                 }
+                .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).linkPointer()
+            .accessibilityValue(expanded ? "Expanded" : "Collapsed")
+            .accessibilityIdentifier("history.expand")
+            if batch.undone {
+                Text(restores ? "restored" : "undone").zfont(12).foregroundStyle(Theme.meta)
+            } else {
+                GlassButton(title: action, symbol: "arrow.uturn.backward") {
+                    library.restoreUndoBatch(batch.id)
+                }
+                .disabled(!library.canUndo || batch.count == 0)
             }
         }
-        .contentShape(Rectangle())
-        .onTapGesture { toggle() }
+    }
+
+    private func tagRow(_ item: UndoEntryVM) -> some View {
+        let tags = (item.tags ?? []).joined(separator: "  ")
+        return HStack(spacing: Space.m) {
+            let box = CGSize(width: 56, height: 44)
+            Group {
+                if let draft = item.draft, [.image, .video, .gif].contains(draft.kind) {
+                    StagedArt(item: draft, size: StagedArt.fitted(draft, in: box, library: library))
+                } else {
+                    Image(systemName: item.draft?.kind.symbol ?? "tag").foregroundStyle(Theme.muted)
+                }
+            }
+            .frame(width: box.width, height: box.height).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: Space.xs) {
+                Text(item.draft?.reviewTitle ?? "Draft unavailable").zfont(12, .bold).foregroundStyle(Theme.text)
+                    .lineLimit(2).truncationMode(.middle)
+                Text(tags).zfont(12).foregroundStyle(Theme.general).lineLimit(2).help(tags)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if batch.undone || item.entry.undone {
+                Text("undone").zfont(11).foregroundStyle(Theme.meta)
+                    .accessibilityIdentifier("history.tagUndone")
+            } else if item.draft != nil {
+                GlassButton(title: "Undo") { library.restoreUndoEntry(item.entry.id) }
+                    .disabled(!library.canUndo)
+                    .accessibilityLabel("Undo tags on \(item.draft?.reviewTitle ?? "draft")")
+                    .accessibilityIdentifier("history.undoTags")
+            }
+        }
     }
 
     @ViewBuilder private func itemCell(_ item: UndoEntryVM) -> some View {
@@ -92,12 +142,14 @@ private struct UndoBatchRow: View {
 
             Text(name(item)).zfont(11).foregroundStyle(Theme.text).lineLimit(1).frame(width: side, alignment: .leading)
 
-            if item.entry.undone {
-                Text(item.entry.op == "create_meme" ? "undone" : "restored").zfont(11).foregroundStyle(Theme.meta)
+            let restore = item.entry.op == "delete_meme" || item.entry.op == "stage_removed"
+            if batch.undone || item.entry.undone {
+                Text(restore ? "restored" : "undone").zfont(11).foregroundStyle(Theme.meta)
             } else {
-                LinkText(text: item.entry.op == "create_meme" ? "Undo" : "Restore", size: 11, weight: .bold) {
-                    library.restoreUndoEntry(item.entry.id); reload()
+                LinkText(text: restore ? "Restore" : "Undo", size: 11, weight: .bold) {
+                    library.restoreUndoEntry(item.entry.id)
                 }
+                .disabled(!library.canUndo || batch.count == 0)
             }
         }
     }
@@ -111,9 +163,5 @@ private struct UndoBatchRow: View {
         return item.entry.op == "stage_removed" ? "staged item" : "item"
     }
 
-    private func toggle() {
-        expanded.toggle()
-        if expanded, items.isEmpty { items = library.undoEntries(of: batch.id) }
-    }
-    private func reload() { items = library.undoEntries(of: batch.id) }
+    private func reload() { items = expanded ? library.undoEntries(of: batch.id) : [] }
 }

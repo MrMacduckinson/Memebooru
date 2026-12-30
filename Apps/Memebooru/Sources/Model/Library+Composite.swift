@@ -27,6 +27,7 @@ extension Library {
     }
 
     func pruneStagingSelection() {
+        if stagedItems.isEmpty { stagingSelecting = false; return }
         guard !stagingSelection.isEmpty else { return }
         let visible = Set(shownStaged.map(\.id))
         stagingSelection.removeAll { !visible.contains($0) }
@@ -51,14 +52,16 @@ extension Library {
         let ids = selectedStaged.map(\.id)
         guard let staging, !names.isEmpty, !ids.isEmpty, busy == nil else { return false }
         busy = "Adding tags…"
-        let result = await MediaLoader.run { Result { try staging.addTags(names, to: ids) } }
+        let result = await MediaLoader.run { Result { try staging.addTagsWithUndo(names, to: ids) } }
         guard self.staging === staging else { return false }
         busy = nil
         switch result {
-        case .success(let count):
+        case .success(let batch):
             reloadStaging()
-            notice = count == 0 ? "These tags are already present." : "Added tags to \(plural(count, "draft"))."
+            reloadUndoHistory()
+            notice = batch == nil ? "These tags are already present." : nil
             noticeAction = nil
+            undoBar = batch ?? undoBar
             return true
         case .failure(let error):
             errorMessage = "\(error)"
@@ -111,8 +114,8 @@ extension Library {
                 switch result {
                 case .success(let item):
                     stagingSelecting = false
-                    lastUndoLabel = "Combined \(ids.count) pictures"
-                    reloadStaging(); refreshUndo()
+                    reloadStaging()
+                    showUndo("Combined \(ids.count) pictures")
                     section = .staging
                     openStaged = item.id
                 case .failure(let e): errorMessage = "\(e)"
@@ -138,8 +141,8 @@ extension Library {
         guard let staging else { return }
         do {
             let parts = try staging.split(item.id)
-            lastUndoLabel = "Split into \(parts.count) pictures"
-            reloadStaging(); refreshUndo()
+            reloadStaging()
+            showUndo("Split into \(parts.count) pictures")
             openStaged = parts.first?.id
         } catch { errorMessage = "\(error)" }
     }

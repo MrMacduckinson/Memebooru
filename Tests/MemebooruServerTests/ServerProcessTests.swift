@@ -82,10 +82,12 @@ struct ServerProcessTests {
 
         let server = try ServerBinary.Running(["-c", coll.path, "--port", "0"], env: env)
         defer { server.terminate() }
-        #expect(await eventually(.seconds(20)) { server.output.contains("sync: listening on port") }, "\(server.output)\n\(server.errors)")
+        // The listener starts before the daemon reports whether Telegram is enabled.
+        let ready = "telegram: no TELEGRAM_BOT_TOKEN — running sync only"
+        try #require(await eventually(.seconds(20)) { server.output.contains(ready) }, "Sync-only startup timed out")
         let log = server.output
-        #expect(log.contains("telegram: no TELEGRAM_BOT_TOKEN — running sync only"), "\(log)")
-        #expect(log.contains("device \"proc-server\""), "\(log)")
+        #expect(log.contains("sync: listening on port"))
+        #expect(log.contains("device \"proc-server\""))
         let port = try #require(log.firstMatch(of: /listening on port (\d+); pairing code (\d{6})/).flatMap { UInt16($0.1) })
         let code1 = try #require(log.firstMatch(of: /pairing code (\d{6})/).map { String($0.1) })
 
@@ -118,9 +120,9 @@ struct ServerProcessTests {
         let id1 = try deviceID()
         let restarted = try ServerBinary.Running(["-c", coll.path], env: ServerBinary.environment(home: dir, ["MEMEBOORU_NAME": "proc-server", "MEMEBOORU_SYNC_PORT": "0"]))
         defer { restarted.terminate() }
-        #expect(await eventually(.seconds(20)) { restarted.output.contains("sync: listening on port") }, "\(restarted.output)\n\(restarted.errors)")
+        try #require(await eventually(.seconds(20)) { restarted.output.contains(ready) }, "Sync-only restart timed out")
         let log2 = restarted.output
-        #expect(log2.contains("— 1 posts"), "\(log2)")
+        #expect(log2.contains("— 1 posts"))
         let port2 = try #require(log2.firstMatch(of: /listening on port (\d+)/).flatMap { UInt16($0.1) })
         let code3 = try #require(log2.firstMatch(of: /pairing code (\d{6})/).map { String($0.1) })
 

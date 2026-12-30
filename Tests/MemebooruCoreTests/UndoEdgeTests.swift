@@ -4,6 +4,22 @@ import Testing
 
 /// Note: the undo log has no redo; "ordering" here is strict LIFO over batches, with per-entry restores.
 @Suite struct UndoEdgeTests {
+    @Test func incompleteUnknownAndAlreadyUndoneActionsAreNotReplayed() throws {
+        let t = try TempCollection(), c = t.collection
+        let batch = try c.undo.begin(kind: "future", summary: "Unknown action")
+        try c.undo.record(batch, op: "future_operation", data: nil)
+        let entry = try #require(try c.undo.entries(of: batch).first)
+        #expect(throws: CollectionError.self) { try c.undo.undo(batch) }
+        #expect(throws: CollectionError.self) { try c.undo.restoreEntry(entry.id) }
+        try c.undo.finish(batch)
+        #expect(throws: CollectionError.self) { try c.undoLast() }
+        #expect(try c.undo.entries(of: batch) == [entry])
+        try c.db.run("UPDATE undo_batch SET undone = 1 WHERE id = ?", [batch])
+        try c.undo.undo(batch)
+        try c.undo.restoreEntry(entry.id)
+        #expect(try c.undo.entries(of: batch) == [entry])
+    }
+
     private func stage(_ t: TempCollection, _ name: String) throws -> StagedItem {
         try t.collection.staging.add(file: try t.file(name, name), source: "test")
     }
