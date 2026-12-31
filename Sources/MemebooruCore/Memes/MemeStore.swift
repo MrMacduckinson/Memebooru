@@ -185,6 +185,7 @@ public final class MemeStore: @unchecked Sendable {
     public func addAsset(_ a: Asset) throws -> Asset {
         try db.transaction {
             try db.run("INSERT INTO asset(\(Self.assetColumns)) VALUES (\(Self.assetPlaceholders))", Self.assetValues(a))
+            guard db.changes == 1 else { throw CollectionError("Could not save this media attachment.") }
             var stored = a
             stored.id = db.lastInsertRowID
             try oplog.record(entity: "asset", id: a.memeID.rawValue, field: "\(a.role.rawValue):\(a.order)",

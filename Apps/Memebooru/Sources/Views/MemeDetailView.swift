@@ -275,7 +275,7 @@ struct MemeDetailView: View {
                     actionLink("Export tweet image…", "photo") { exportTweetImage() }
                 }
                 if meme.payload.composite != nil { actionLink("Edit layout…", "rectangle.split.2x1") { library.compositeEditor = .meme(meme.id) } }
-                if MediaEditor.canCrop(meme.kind) || MediaEditor.canTrim(meme.kind), meme.payload.composite == nil {
+                if MediaEditor.canCrop(meme.kind) || MediaEditor.canTrim(meme.kind) {
                     actionLink(StagedDetailView.editTitle(meme.kind, edited: library.primaryAsset(of: meme.id)?.edit != nil),
                                StagedDetailView.editSymbol(meme.kind)) { library.editTarget = .meme(meme.id) }
                 }

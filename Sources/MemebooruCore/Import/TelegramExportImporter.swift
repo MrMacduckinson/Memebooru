@@ -17,8 +17,9 @@ public struct TelegramExportImporter: Sendable {
     public init(staging: StagingArea, options: Options = Options()) { self.staging = staging; self.options = options }
 
     public func importExport(at dir: URL, progress: ((String) -> Void)? = nil) throws -> ImportReport {
-        let file = dir.appendingPathComponent("result.json")
-        guard let data = try? Data(contentsOf: file),
+        let folder = dir.resolvingSymlinksInPath().standardizedFileURL
+        guard let file = Self.localFile("result.json", in: folder),
+              let data = try? Data(contentsOf: file),
               let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let messages = root["messages"] as? [[String: Any]] else {
             throw CollectionError("no readable result.json in \(dir.path)")
@@ -28,7 +29,7 @@ public struct TelegramExportImporter: Sendable {
 
         for msg in messages where (msg["type"] as? String) == "message" {
             let text = Self.flatten(msg["text"])
-            let date = (msg["date_unixtime"] as? String).flatMap(Double.init).map { Date(timeIntervalSince1970: $0) }
+            let date = Self.unixDate(msg["date_unixtime"])
                 ?? Self.parseDate(msg["date"] as? String)
             let mediaType = msg["media_type"] as? String
             var ctx: [String] = ["Telegram: \(chat)"]
@@ -42,8 +43,10 @@ public struct TelegramExportImporter: Sendable {
                 if mediaType == "sticker" { guard options.includeStickers else { continue }; tags.append("sticker") }
                 if mediaType == "voice_message" || mediaType == "video_message" { guard options.includeVoice else { continue } }
                 if mediaType == "animation" { tags.append("gif") }
-                let url = dir.appendingPathComponent(rel)
-                guard FileManager.default.fileExists(atPath: url.path) else { report.skipped.append((url, "missing file")); continue }
+                guard let url = Self.localFile(rel, in: folder) else {
+                    report.skipped.append((dir.appendingPathComponent((rel as NSString).lastPathComponent), "missing file"))
+                    continue
+                }
                 guard MediaType.detect(url: url) != nil else { report.skipped.append((url, "unsupported")); continue }
                 progress?(rel)
                 do {
@@ -58,6 +61,23 @@ public struct TelegramExportImporter: Sendable {
             }
         }
         return report
+    }
+
+    /// Only read regular files under the selected folder, including the export index itself.
+    private static func localFile(_ path: String, in folder: URL) -> URL? {
+        guard !path.isEmpty, !path.hasPrefix("/"), !path.contains("\0"),
+              !path.split(separator: "/").contains("..") else { return nil }
+        let file = folder.appendingPathComponent(path).resolvingSymlinksInPath().standardizedFileURL
+        guard file.pathComponents.starts(with: folder.pathComponents),
+              (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { return nil }
+        return file
+    }
+
+    private static func unixDate(_ raw: Any?) -> Date? {
+        let seconds = (raw as? String).flatMap(Double.init) ?? (raw as? NSNumber)?.doubleValue
+        guard let seconds, seconds.isFinite else { return nil }
+        let date = Date(timeIntervalSince1970: seconds)
+        return (Date.distantPast...Date.distantFuture).contains(date) ? date : nil
     }
 
     /// `text` is either a string or an array of strings / `{type,text}` entities.

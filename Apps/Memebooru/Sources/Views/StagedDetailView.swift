@@ -428,7 +428,7 @@ struct StagedDetailView: View {
 
     private func actions(_ item: StagedItem) -> some View {
         VStack(alignment: .leading, spacing: Space.m) {
-            Button { if let saved = save(item) { library.commitAndAdvance(saved) } } label: {
+            Button { library.commitAndAdvance(item) } label: {
                 HStack(spacing: Space.s) {
                     Image(systemName: "checkmark").font(.system(size: 16, weight: .semibold))
                     Text(item.willConvert && library.canConvert ? "Convert & commit" : "Commit").zfont(12, .bold)
@@ -485,7 +485,7 @@ struct StagedDetailView: View {
     /// Keyboard review: invisible buttons carrying the shortcuts.
     private func shortcuts(_ item: StagedItem) -> some View {
         ZStack {
-            Button("") { if let saved = save(item) { library.commitAndAdvance(saved) } }.keyboardShortcut(.return, modifiers: .command)
+            Button("") { library.commitAndAdvance(item) }.keyboardShortcut(.return, modifiers: .command)
             if editingText != true {
                 Button("") {
                     if !Self.handleTextShortcut(.delete) { library.discardAndAdvance(item) }

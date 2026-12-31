@@ -1,10 +1,60 @@
 import SwiftUI
 import AVFoundation
+import Combine
 import MemebooruCore
+
+// A button can run before SwiftUI publishes the new focus. Keep typed values in the sheet itself.
+@MainActor @Observable final class EditFields {
+    private var drafts: [String: String] = [:]
+    private var invalid: String?
+    var error: String? { invalid.map { "Check the \($0) value." } }
+
+    func discard(_ title: String) {
+        guard drafts.removeValue(forKey: title) != nil else { return }
+        if invalid == title { invalid = nil }
+    }
+
+    func clearTime() { ["Start", "End"].forEach { discard($0) } }
+    func clearMargins() { ["Left", "Right", "Top", "Bottom"].forEach { discard($0) } }
+
+    func binding(_ title: String, showing value: String) -> Binding<String> {
+        Binding(get: { self.drafts[title] ?? value }, set: {
+            self.drafts[title] = $0
+            if self.invalid == title { self.invalid = nil }
+        })
+    }
+
+    func finish(_ title: String, discardInvalid: Bool = false, apply: (String) -> Bool) -> Bool {
+        guard let text = drafts[title] else { return true }
+        guard apply(text) || discardInvalid else {
+            invalid = title
+            return false
+        }
+        discard(title)
+        return true
+    }
+
+    func finishTime(_ title: String, value: Binding<Int64>, discardInvalid: Bool = false) -> Bool {
+        finish(title, discardInvalid: discardInvalid) { text in
+            guard let ms = TimeField.parse(text) else { return false }
+            value.wrappedValue = ms
+            return value.wrappedValue == ms
+        }
+    }
+
+    func finishMargin(_ title: String, value: Binding<Int>, discardInvalid: Bool = false) -> Bool {
+        finish(title, discardInvalid: discardInvalid) { text in
+            guard let pixels = Int(text.trimmingCharacters(in: .whitespaces)), pixels >= 0 else { return false }
+            value.wrappedValue = pixels
+            return value.wrappedValue == pixels
+        }
+    }
+}
 
 /// The stretch of a video or sound to keep: a bar (with the waveform for sounds) and two handles,
 /// zoomable so the ends can be put to the millisecond; the times can be typed too.
 struct TrimBar: View {
+    let fields: EditFields
     let durationMs: Int64
     @Binding var range: TimeRange
     let peaks: [Float]?
@@ -27,16 +77,42 @@ struct TrimBar: View {
             .background(RoundedRectangle(cornerRadius: 4).fill(Color(hex: 0x2B302C)))
             .clipShape(RoundedRectangle(cornerRadius: 4))
 
-            HStack(spacing: Space.m) {
-                TimeField(title: "Start", ms: Binding(get: { range.startMs }, set: { range.startMs = min(max(0, $0), range.endMs - 1) }))
-                TimeField(title: "End", ms: Binding(get: { range.endMs }, set: { range.endMs = max(min(durationMs, $0), range.startMs + 1) }))
+            FlowLayout(spacing: Space.m, lineSpacing: Space.s) {
+                TimeField(fields: fields, title: "Start", ms: startValue)
+                TimeField(fields: fields, title: "End", ms: endValue)
                 Text("Keeps \(TimeField.format(range.durationMs)) of \(TimeField.format(durationMs))").zfont(11).foregroundStyle(Theme.muted)
-                Spacer()
-                GlassIconButton(symbol: "minus.magnifyingglass") { zoom = max(1, zoom / 2) }.help("Zoom out")
-                GlassIconButton(symbol: "plus.magnifyingglass") { zoom = min(256, zoom * 2) }.help("Zoom in, to place the ends to the millisecond")
-                Text(zoom <= 1 ? "Whole" : "\(Int(zoom))×").zfont(11).foregroundStyle(Theme.muted).monospacedDigit().frame(width: 40, alignment: .leading)
+                HStack(spacing: Space.s) {
+                    GlassIconButton(symbol: "minus.magnifyingglass") { zoom = max(1, zoom / 2) }.help("Zoom out")
+                    GlassIconButton(symbol: "plus.magnifyingglass") { zoom = min(256, zoom * 2) }.help("Zoom in, to place the ends to the millisecond")
+                    Text(zoom <= 1 ? "Whole" : "\(Int(zoom))×").zfont(11).foregroundStyle(Theme.muted).monospacedDigit().fixedSize().frame(minWidth: 40, alignment: .leading)
+                }
             }
         }
+    }
+
+    static func time(at x: CGFloat, width: CGFloat, duration: Int64) -> Int64? {
+        guard width.isFinite, width > 0, x.isFinite, duration > 0 else { return nil }
+        if x >= width { return duration }
+        return Int64(exactly: (max(0, x) / width * CGFloat(duration)).rounded(.down))
+    }
+
+    private var startValue: Binding<Int64> { Binding(get: { range.startMs }, set: { enter(start: true, ms: $0) }) }
+    private var endValue: Binding<Int64> { Binding(get: { range.endMs }, set: { enter(start: false, ms: $0) }) }
+
+    func finishTyping() -> Bool {
+        fields.finishTime("Start", value: startValue) && fields.finishTime("End", value: endValue)
+    }
+
+    // Dragging can clamp to an endpoint. Reject an invalid typed value without moving the handle.
+    func enter(start: Bool, ms: Int64) {
+        guard ms >= 0, ms <= durationMs, start ? ms < range.endMs : ms > range.startMs else { return }
+        move(start: start, to: ms)
+    }
+
+    private func move(start: Bool, to ms: Int64) {
+        if start { range.startMs = min(max(0, ms), range.endMs - 1) }
+        else { range.endMs = max(min(durationMs, ms), range.startMs + 1) }
+        onScrub(start ? range.startMs : range.endMs)
     }
 
     private func bar(width: CGFloat, height: CGFloat) -> some View {
@@ -44,10 +120,11 @@ struct TrimBar: View {
         let x0 = CGFloat(range.startMs) * k, x1 = CGFloat(range.endMs) * k
         return ZStack(alignment: .topLeading) {
             Canvas { ctx, size in
+                guard size.width > 0, size.height > 0 else { return }
                 if let peaks, !peaks.isEmpty {
                     // Each bar as tall as the loudest moment in its stretch, against the loudest of all
                     // (so a quiet recording still shows its shape); more bars as it's zoomed in.
-                    let step = max(1, Int(CGFloat(peaks.count) / size.width))
+                    let step = max(1, Int(CGFloat(peaks.count) / max(1, size.width)))
                     let top = max(peaks.max() ?? 1, 0.0001)
                     var p = Path()
                     for i in stride(from: 0, to: peaks.count, by: step) {
@@ -72,10 +149,12 @@ struct TrimBar: View {
         .contentShape(Rectangle())
         .gesture(DragGesture(minimumDistance: 0)
             .onChanged { v in
-                if grabbed == nil { grabbed = abs(v.startLocation.x - x0) <= abs(v.startLocation.x - x1) }
-                guard k > 0, let ms = Int64(exactly: (max(0, min(width, v.location.x)) / k).rounded(.down)) else { return }
-                if grabbed == true { range.startMs = min(ms, range.endMs - 1) } else { range.endMs = max(ms, range.startMs + 1) }
-                onScrub(grabbed == true ? range.startMs : range.endMs)
+                if grabbed == nil {
+                    grabbed = abs(v.startLocation.x - x0) <= abs(v.startLocation.x - x1)
+                    fields.discard(grabbed == true ? "Start" : "End")
+                }
+                guard let ms = Self.time(at: v.location.x, width: width, duration: durationMs) else { return }
+                move(start: grabbed == true, to: ms)
             }
             .onEnded { _ in grabbed = nil })
     }
@@ -83,10 +162,10 @@ struct TrimBar: View {
 
 /// "1:02.345" — minutes, seconds and milliseconds; typed the same way.
 struct TimeField: View {
+    @Environment(\.zoom) private var fontZoom
+    let fields: EditFields
     let title: String
     @Binding var ms: Int64
-    @State private var text = ""
-    @State private var dirty = false
     @FocusState private var focused: Bool
 
     static func format(_ ms: Int64) -> String {
@@ -104,26 +183,67 @@ struct TimeField: View {
     var body: some View {
         HStack(spacing: Space.xs) {
             Text(title).zfont(11, .bold).foregroundStyle(Theme.muted)
-            TextField("", text: Binding(get: { text }, set: { if $0 != text { text = $0; dirty = true } })).textFieldStyle(.plain).zfont(12).monospacedDigit().frame(width: 72)
+            TextField("", text: fields.binding(title, showing: Self.format(ms)))
+                .textFieldStyle(.plain).zfont(12).monospacedDigit().frame(width: 82 * max(1, fontZoom))
+                .accessibilityLabel(title)
                 .focused($focused).fieldChrome(focused: focused)
-                .onSubmit { commit() }
-                .onChange(of: focused) { _, f in if !f { commit() } }
+                .onSubmit { _ = fields.finishTime(title, value: $ms) }
+                .onChange(of: focused) { _, f in
+                    if !f { _ = fields.finishTime(title, value: $ms, discardInvalid: true) }
+                }
         }
-        .onAppear { text = Self.format(ms) }
-        .onChange(of: ms) { _, v in if !dirty { text = Self.format(v) } }
+    }
+}
+
+/// A separate item for each audition keeps late notifications from stopping a replay.
+@MainActor @Observable
+final class TrimPreview {
+    let player = AVPlayer()
+    private(set) var playhead: Int64?
+    private(set) var playingRange: TimeRange?
+    var playing: Bool { playhead != nil }
+    @ObservationIgnored private var observer: Any?
+
+    func play(_ url: URL, range: TimeRange) {
+        stop()
+        let item = AVPlayerItem(url: url)
+        item.forwardPlaybackEndTime = CMTime(value: range.endMs, timescale: 1000)
+        player.replaceCurrentItem(with: item)
+        playingRange = range
+        playhead = range.startMs
+        let start = CMTime(value: range.startMs, timescale: 1000)
+        player.seek(to: start, toleranceBefore: .zero, toleranceAfter: .zero)
+        let current = ObjectIdentifier(item)
+        observer = player.addPeriodicTimeObserver(forInterval: CMTime(value: 50, timescale: 1000), queue: .main) { [weak self] time in
+            MainActor.assumeIsolated {
+                guard let self, let item = self.player.currentItem, ObjectIdentifier(item) == current,
+                      let ms = Int64(exactly: (time.seconds * 1000).rounded()) else { return }
+                self.playhead = max(range.startMs, min(ms, range.endMs))
+            }
+        }
+        player.play()
     }
 
-    private func commit() {
-        if dirty, let v = Self.parse(text) { ms = v }
-        dirty = false
-        text = Self.format(ms)
+    func ended(_ item: AVPlayerItem) {
+        if item === player.currentItem { stop() }
+    }
+
+    func stop() {
+        player.pause()
+        player.currentItem?.cancelPendingSeeks()
+        if let observer { player.removeTimeObserver(observer); self.observer = nil }
+        player.replaceCurrentItem(with: nil)
+        playingRange = nil
+        playhead = nil
     }
 }
 
 /// Trimming a sound: its waveform, the quiet ends already found, a player for the kept part.
 struct TrimEditor: View {
+    @State private var fields = EditFields()
     @Environment(Library.self) private var library
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.compactLayout) private var compact
     let target: EditTarget
     let source: EditSource
 
@@ -132,10 +252,7 @@ struct TrimEditor: View {
     @State private var range = TimeRange(startMs: 0, endMs: 1)
     @State private var note = ""
     @State private var working = true
-    @State private var player = AVPlayer()
-    @State private var playing = false
-    @State private var playhead: Int64?
-    @State private var observers: [Any] = []
+    @State private var preview = TrimPreview()
 
     var body: some View {
         VStack(alignment: .leading, spacing: Space.l) {
@@ -146,72 +263,86 @@ struct TrimEditor: View {
             }
             Rule()
             if duration > 0 {
-                TrimBar(durationMs: duration, range: $range, peaks: peaks, playhead: playhead)
+                bar
             } else if !working {
                 Text("Couldn't read the sound in this file.").zfont(12).foregroundStyle(Theme.muted)
             }
-            HStack(spacing: Space.s) {
-                GlassButton(title: playing ? "Stop" : "Play what's kept", symbol: playing ? "stop.fill" : "play.fill") { togglePlay() }
-                    .disabled(duration == 0)
-                GlassButton(title: "Find quiet ends", symbol: "wand.and.rays") { Task { await detect() } }.disabled(working)
-                GlassButton(title: "Keep it all", symbol: "arrow.uturn.backward") { range = TimeRange(startMs: 0, endMs: duration); note = "The whole sound is kept." }
+            FlowLayout(spacing: Space.s, lineSpacing: Space.s) {
+                GlassButton(title: preview.playing ? "Stop" : "Play what's kept", symbol: preview.playing ? "stop.fill" : "play.fill") {
+                    if preview.playing { preview.stop() } else if bar.finishTyping() { preview.play(source.url, range: range) }
+                }.disabled(duration == 0)
+                GlassButton(title: "Find quiet ends", symbol: "wand.and.rays") {
+                    fields.clearTime()
+                    Task { await detect() }
+                }.disabled(working || duration == 0)
+                GlassButton(title: "Keep it all", symbol: "arrow.uturn.backward") {
+                    fields.clearTime()
+                    range = TimeRange(startMs: 0, endMs: duration); note = "The whole sound is kept."
+                }.disabled(duration == 0 || working)
                 if source.edit != nil {
                     LinkText(text: "Undo all edits (back to the original)", color: Theme.danger, size: 12) { library.applyEdit(target, nil) }
                 }
             }
             Spacer(minLength: 0)
+            let status = Text(fields.error ?? note).zfont(12).foregroundStyle(fields.error == nil ? Theme.muted : Theme.danger)
+            if compact && (fields.error != nil || !note.isEmpty) { status }
             HStack {
-                Text(note).zfont(12).foregroundStyle(Theme.muted)
+                if !compact { status }
                 Spacer()
                 GlassButton(title: "Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
                 GlassButton(title: "Apply", symbol: "checkmark", prominent: true) {
+                    guard bar.finishTyping() else { return }
                     let whole = range.startMs <= 0 && range.endMs >= duration
                     library.applyEdit(target, whole ? nil : MediaEdit(trim: range))
                 }
                 .keyboardShortcut(.defaultAction).disabled(duration == 0)
             }
         }
+        #if os(macOS)
         .padding(Space.xl)
         .frame(minWidth: 820, minHeight: 360)
+        #else
+        .padding(Space.m)
+        #endif
         .background(Theme.background)
         .task { await start() }
-        .onDisappear { stop() }
+        .onChange(of: range) { if preview.playing, preview.playingRange != range { preview.stop() } }
+        .onReceive(NotificationCenter.default.publisher(for: .AVPlayerItemDidPlayToEndTime)
+            .receive(on: DispatchQueue.main)) { event in
+            if let item = event.object as? AVPlayerItem { preview.ended(item) }
+        }
+        .onReceive(preview.player.publisher(for: \.currentItem).compactMap { $0?.publisher(for: \.status) }
+            .switchToLatest().receive(on: DispatchQueue.main)) { status in
+            if status == .failed, preview.player.currentItem?.status == .failed {
+                preview.stop()
+                note = "Couldn't play this sound."
+            }
+        }
+        .onDisappear { preview.stop() }
+    }
+
+    private var bar: TrimBar {
+        TrimBar(fields: fields, durationMs: duration, range: $range, peaks: peaks, playhead: preview.playhead)
     }
 
     private func start() async {
-        if let w = await library.waveform(source, count: 4000) {
-            peaks = w.peaks; duration = w.durationMs
-            range = source.edit?.trim ?? TimeRange(startMs: 0, endMs: w.durationMs)
-        }
-        player.replaceCurrentItem(with: AVPlayerItem(url: source.url))
+        guard let w = await library.waveform(source, count: 4000), w.durationMs > 0, !Task.isCancelled else { working = false; return }
+        peaks = w.peaks; duration = w.durationMs
+        range = source.edit?.trim ?? TimeRange(startMs: 0, endMs: w.durationMs)
         if source.edit?.trim != nil { note = "Trimmed earlier; change it, or choose Keep it all."; working = false } else { await detect() }
     }
 
     private func detect() async {
         working = true
         defer { working = false }
-        if let r = await library.detectSilence(source) {
+        let before = range
+        let result = await library.detectSilence(source)
+        guard !Task.isCancelled, range == before else { return }
+        if let r = result {
             range = r
             note = "Cut \(TimeField.format(r.startMs)) of quiet at the start and \(TimeField.format(duration - r.endMs)) at the end."
         } else {
             note = "No quiet ends found — drag the handles to trim."
         }
-    }
-
-    private func togglePlay() {
-        if playing { stop(); return }
-        let start = CMTime(value: range.startMs, timescale: 1000), end = CMTime(value: range.endMs, timescale: 1000)
-        player.seek(to: start, toleranceBefore: .zero, toleranceAfter: .zero)
-        observers.append(player.addBoundaryTimeObserver(forTimes: [NSValue(time: end)], queue: .main) { Task { @MainActor in stop() } })
-        observers.append(player.addPeriodicTimeObserver(forInterval: CMTime(value: 50, timescale: 1000), queue: .main) { t in
-            Task { @MainActor in playhead = Int64(exactly: (t.seconds * 1000).rounded()) }
-        })
-        player.play(); playing = true
-    }
-
-    private func stop() {
-        player.pause(); playing = false; playhead = nil
-        for o in observers { player.removeTimeObserver(o) }
-        observers = []
     }
 }

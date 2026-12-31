@@ -107,6 +107,131 @@ final class AppFixture {
 
 @MainActor
 @Suite(.serialized) struct StagingReviewTests {
+    @Test func invalidInputOrFailedStorageNeverPretendsToAddAMeme() async throws {
+        let f = try AppFixture(); defer { f.tearDown() }
+        let l = f.library
+        l.go(.history)
+        #expect(throws: CollectionError.self) { try l.stage(text: "  \t\n") }
+        await #expect(throws: CollectionError.self) { try await l.importTweet("not a tweet") }
+        #expect(!l.stage(urls: []))
+        #expect(!l.stage(urls: [URL(string: "https://example.invalid/local.png")!]))
+        try f.collection.db.exec("""
+            CREATE TEMP TRIGGER fail_insert BEFORE INSERT ON staged
+            BEGIN SELECT RAISE(ABORT, 'no room'); END
+            """)
+        #expect(throws: (any Error).self) { try l.stage(text: "do not lose this") }
+        #expect(l.busy == nil && l.section == .history)
+        #expect(try f.staging.count() == 0)
+    }
+
+    @Test func addingTextWhileDraftHasInvalidTagsKeepsBothInputs() throws {
+        let f = try AppFixture(); defer { f.tearDown() }
+        let l = f.library, draft = try f.text("original")
+        l.go(.staging)
+        l.openStaged = draft.id
+        let editor = try #require(l.stagingEditor)
+        editor.general = "-invalid"
+        try l.stage(text: "new")
+        #expect(l.openStaged == draft.id && l.stagingEditor === editor)
+        #expect(l.errorMessage != nil && editor.general == "-invalid")
+        #expect(try f.staging.count() == 2)
+        editor.general = "valid"
+        #expect(l.go(.staging))
+        #expect(try f.staging.get(draft.id)?.userTags == ["valid"])
+    }
+
+    @Test func pickerErrorsAreVisibleButCancellationIsQuiet() {
+        let l = Library(), url = FileManager.default.temporaryDirectory
+        #expect(l.pickerSelection(.success(url)) == url)
+        #expect(l.pickerSelection(Result<URL, Error>.failure(CocoaError(.userCancelled))) == nil)
+        #expect(l.errorMessage == nil)
+        let denied = CocoaError(.fileReadNoPermission)
+        #expect(l.pickerSelection(Result<[URL], Error>.failure(denied)) == nil)
+        #expect(l.errorMessage == denied.localizedDescription)
+    }
+
+    @Test func closedCollectionRefusesAnImport() throws {
+        let l = Library()
+        #expect(throws: CollectionError.self) { try l.stage(text: "keep me") }
+        #expect(!l.stage(urls: [FileManager.default.temporaryDirectory]))
+        #expect(l.errorMessage != nil && l.busy == nil)
+    }
+
+    @Test func addingTextRevealsTheNewDraftWithoutLosingPostEdits() throws {
+        let f = try AppFixture(); defer { f.tearDown() }
+        let l = f.library, post = Meme(kind: .text)
+        try f.collection.memes.insert(post)
+        l.stagingKind = .image
+        l.stagingFilter = "elsewhere"
+        l.openDetail(post.id)
+        l.detailStack.last?.context = "keep this edit"
+        try l.stage(text: "  the new draft\n")
+        #expect(l.section == .staging)
+        #expect(l.detailStack.isEmpty)
+        #expect(try f.collection.memes.get(post.id)?.context == "keep this edit")
+        #expect(l.shownStaged.map(\.textVerbatim) == ["  the new draft\n"])
+        #expect(try f.collection.memes.count() == 1)
+    }
+
+    @Test func failedImportStaysOnTheCurrentPage() async throws {
+        let f = try AppFixture(); defer { f.tearDown() }
+        let l = f.library
+        l.go(.tags)
+        let missing = f.dir.deletingLastPathComponent().appendingPathComponent("missing.jpg")
+        l.stage(urls: [missing])
+        try await f.eventually("missing file") { l.busy == nil }
+        #expect(l.section == .tags)
+        #expect(l.errorMessage?.contains("missing.jpg") == true)
+        #expect(l.stagedItems.isEmpty)
+    }
+
+    @Test func importingPicturesRespectsMatchingFiltersAndReportsSkippedFiles() async throws {
+        let f = try AppFixture(); defer { f.tearDown() }
+        let l = f.library
+        let file = f.dir.deletingLastPathComponent().appendingPathComponent("sunset.png")
+        try AppFixture.png(width: 20, height: 24).write(to: file)
+        l.stagingKind = .image
+        l.stagingFilter = "sunset"
+        l.stage(urls: [file, file.deletingLastPathComponent().appendingPathComponent("broken.jpg")])
+        try await f.eventually("partial import") { l.busy == nil }
+        #expect(l.section == .staging)
+        #expect(l.shownStaged.map(\.originalName) == ["sunset.png"])
+        #expect(l.stagingKind == .image && l.stagingFilter == "sunset")
+        #expect(l.errorMessage?.contains("broken.jpg") == true)
+        #expect(l.errorMessage?.contains(f.dir.path) == false)
+    }
+
+    @Test func staleStopAndOverlappingDropsCannotReplaceTheActiveOperation() async throws {
+        let f = try AppFixture(); defer { f.tearDown() }
+        let l = f.library
+        l.cancelActiveImport()
+        #expect(l.busy == nil)
+        l.busy = "Exporting…"
+        let file = f.dir.deletingLastPathComponent().appendingPathComponent("picture.png")
+        try AppFixture.png(width: 20, height: 24).write(to: file)
+        l.stage(urls: [file])
+        #expect(l.busy == "Exporting…")
+        if l.busy != "Exporting…" { try await f.eventually("overlap") { l.busy == nil } }
+        #expect(try f.staging.count() == 0)
+    }
+
+    @Test func anInvalidDraftBlocksCommitBeforeAdvancing() async throws {
+        let f = try AppFixture(); defer { f.tearDown() }
+        let item = try f.text("before")
+        _ = try f.text("another")
+        let l = f.library
+        l.go(.staging)
+        l.openStaged = item.id
+        let editor = try #require(l.stagingEditor)
+        editor.general = "-invalid"
+        l.commitAndAdvance(item)
+        try await f.eventually("commit settled") { l.canUndo }
+        #expect(l.openStaged == item.id && l.stagingEditor === editor)
+        #expect(l.errorMessage != nil)
+        #expect(try f.collection.memes.count() == 0)
+        #expect(try f.staging.count() == 2)
+    }
+
     @Test func saveChangesKeepsTheDraftAndThePostAboveItOpen() throws {
         let f = try AppFixture(); defer { f.tearDown() }
         let item = try f.text("draft"), post = Meme(kind: .text)

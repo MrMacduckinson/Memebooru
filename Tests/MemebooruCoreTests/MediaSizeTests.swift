@@ -102,8 +102,8 @@ private struct AnyBytes: HTTPClient, TweetSource {
     @Test func retryTimeIsTheEarliestWaitingTweet() throws {
         let t = try TempCollection()
         let q = t.collection.wayback
-        nonisolated(unsafe) var clock: Int64 = 1_000_000
-        q.now = { clock }
+        let clock = ManualClock()
+        q.now = { clock.value }
         #expect(try q.nextRetryAt() == nil)                            // nothing queued
         let a = Meme(kind: .tweet, presentation: .native), b = Meme(kind: .tweet, presentation: .native)
         try t.collection.memes.insert(a); try t.collection.memes.insert(b)
@@ -113,8 +113,8 @@ private struct AnyBytes: HTTPClient, TweetSource {
         try q.bump(a.id)
         #expect(try q.nextRetryAt() == nil)                            // b is still due
         try q.bump(b.id); try q.bump(b.id)
-        #expect(try q.nextRetryAt() == clock + WaybackQueue.backoff[0])
-        clock += WaybackQueue.backoff[0]
+        #expect(try q.nextRetryAt() == clock.value + WaybackQueue.backoff[0])
+        clock.advance(WaybackQueue.backoff[0])
         #expect(try q.nextRetryAt() == nil)                            // a's wait is over
     }
 }

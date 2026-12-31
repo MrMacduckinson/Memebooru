@@ -53,6 +53,47 @@ private final class Temp: @unchecked Sendable {
 }
 
 @Suite(.serialized) struct MediaEditTests {
+    @Test(arguments: ["missing", "corrupt", "unlinked", "deleted"])
+    func undoDoesNotReplaceAGoodPictureWithAnUnavailableOriginal(_ failure: String) throws {
+        let t = try Temp()
+        let file = try t.framed("source.png", 40, 40, inner: PixelRect(x: 4, y: 4, width: 32, height: 32), border: (0, 0, 0))
+        let post = try t.staging.commit(t.staging.add(file: file, source: "test").id)
+        let c = t.collection
+        let crop = MediaEdit(crop: PixelRect(x: 2, y: 2, width: 16, height: 16))
+        try c.applyEdit(post.id, crop, analyzer: analyzer)
+        let original = try #require(try c.formats(of: post.id).original)
+        let url = c.media.url(sha256: original.sha256, ext: original.ext)
+        switch failure {
+        case "missing": try FileManager.default.removeItem(at: url)
+        case "corrupt": try Data("wrong content".utf8).write(to: url)
+        case "unlinked": try c.db.run("DELETE FROM asset WHERE role = 'original' AND meme_id = ?", [post.id.rawValue])
+        default: _ = try c.deleteMeme(post.id)
+        }
+        let before = try c.memes.assets(of: post.id)
+        let count = try c.oplog.count()
+        #expect(throws: (any Error).self) { try c.applyEdit(post.id, nil, analyzer: analyzer) }
+        #expect(throws: (any Error).self) { try c.applyEdit(post.id, crop, analyzer: analyzer) }
+        #expect(try c.memes.assets(of: post.id) == before)
+        #expect(try c.oplog.count() == count)
+    }
+
+    @Test func stagedCropCannotBecomeItsOwnOriginalWhenTheSourceGoesMissing() throws {
+        let t = try Temp()
+        let file = try t.framed("source.png", 40, 40, inner: PixelRect(x: 4, y: 4, width: 32, height: 32), border: (0, 0, 0))
+        let draft = try t.staging.add(file: file, source: "test")
+        let crop = MediaEdit(crop: PixelRect(x: 2, y: 2, width: 16, height: 16))
+        let edited = try t.staging.applyEdit(draft.id, crop)
+        let original = try #require(t.staging.original(edited))
+        try FileManager.default.removeItem(at: original)
+        #expect(throws: CollectionError.self) { try t.staging.applyEdit(draft.id, nil) }
+        #expect(throws: CollectionError.self) { try t.staging.applyEdit(draft.id, crop) }
+        #expect(t.staging.original(edited) == nil)
+        #expect(try t.staging.get(draft.id) == edited)
+        #expect(try MediaStore.sha256(of: t.staging.fileURL(edited)) == edited.sha256)
+        try FileManager.default.copyItem(at: file, to: original)
+        #expect(try t.staging.applyEdit(draft.id, nil).sha256 == draft.sha256)
+    }
+
     @Test func failedCropLeavesTheStagedFileAndOriginalIntact() throws {
         let t = try Temp()
         let crop = MediaEdit(crop: PixelRect(x: 0, y: 0, width: 8, height: 8))

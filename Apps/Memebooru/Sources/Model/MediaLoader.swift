@@ -10,12 +10,13 @@ import SwiftUI
 /// Each picture is asked for by the view that shows it (`.task(id:)`), so only that view redraws when
 /// it lands — nothing app-wide is bumped. A view that scrolls away before its turn takes its request
 /// back, so the queue holds what is on screen now, not everything ever scrolled past.
-@MainActor
+@MainActor @Observable
 final class MediaLoader {
     private let cache = NSCache<NSString, PlatformImage>()
     private let firstFrames = NSCache<NSString, CGImage>()
-    private var failed: [String: Int] = [:]
-    private var jobs: [String: Job] = [:]
+    @ObservationIgnored private var failed: [String: Int] = [:]
+    @ObservationIgnored private var jobs: [String: Job] = [:]
+    private(set) var generation = UUID()
 
     nonisolated static let queue: OperationQueue = {
         let q = OperationQueue()
@@ -26,6 +27,7 @@ final class MediaLoader {
     }()
 
     private final class Job {
+        let id = UUID()
         var waiters: [UUID: CheckedContinuation<PlatformImage?, Never>] = [:]
         var operation: Operation?
     }
@@ -39,7 +41,17 @@ final class MediaLoader {
     func cached(_ key: String) -> PlatformImage? { cache.object(forKey: key as NSString) }
 
     func store(_ image: PlatformImage, for key: String) { cache.setObject(image, forKey: key as NSString) }
-    func forgetAll() { cache.removeAllObjects(); firstFrames.removeAllObjects(); failed = [:] }
+    func forgetAll() {
+        generation = UUID()
+        cache.removeAllObjects()
+        firstFrames.removeAllObjects()
+        failed.removeAll()
+        for job in jobs.values {
+            job.operation?.cancel()
+            for waiter in job.waiters.values { waiter.resume(returning: nil) }
+        }
+        jobs.removeAll()
+    }
 
     func firstFrame(_ sha: String) -> CGImage? { firstFrames.object(forKey: sha as NSString) }
 
@@ -48,6 +60,7 @@ final class MediaLoader {
     func prepareFirstFrame(_ url: URL, sha: String) async -> CGImage? {
         if let frame = firstFrame(sha) { return frame }
         guard !Task.isCancelled else { return nil }
+        let request = generation
         let asset = AVURLAsset(url: url)
         var start = CMTime.zero
         if let track = try? await asset.loadTracks(withMediaType: .video).first,
@@ -61,9 +74,9 @@ final class MediaLoader {
         generator.maximumSize = CGSize(width: 1280, height: 1280)
         generator.requestedTimeToleranceBefore = .zero
         for tolerance in [CMTime.zero, .positiveInfinity] {
-            guard !Task.isCancelled else { return nil }
+            guard !Task.isCancelled, generation == request else { return nil }
             generator.requestedTimeToleranceAfter = tolerance
-            if let frame = try? await generator.image(at: start).image, !Task.isCancelled {
+            if let frame = try? await generator.image(at: start).image, !Task.isCancelled, generation == request {
                 firstFrames.setObject(frame, forKey: sha as NSString)
                 return frame
             }
@@ -83,9 +96,9 @@ final class MediaLoader {
                 let job = Job()
                 job.waiters[waiter] = c
                 jobs[key] = job
-                let op = BlockOperation {
+                let op = BlockOperation { [id = job.id] in
                     let img = UncheckedImage(make())
-                    Task { @MainActor in self.finish(key, img.value) }
+                    Task { @MainActor in self.finish(key, id: id, img.value) }
                 }
                 // What was asked for last is most likely what's on screen now.
                 op.queuePriority = newest ? .high : .normal
@@ -97,9 +110,11 @@ final class MediaLoader {
         }
     }
 
-    private func finish(_ key: String, _ img: PlatformImage?) {
+    private func finish(_ key: String, id: UUID, _ img: PlatformImage?) {
+        // A cancelled operation can complete after the same key has been requested again.
+        guard let job = jobs[key], job.id == id else { return }
+        jobs[key] = nil
         if let img { store(img, for: key) } else { failed[key, default: 0] += 1 }
-        guard let job = jobs.removeValue(forKey: key) else { return }
         for c in job.waiters.values { c.resume(returning: img) }
     }
 
@@ -144,22 +159,28 @@ struct LoadedImage<Placeholder: View>: View {
     let load: @MainActor (Library) async -> PlatformImage?
     /// Shown until the picture lands; `true` once it couldn't be made.
     @ViewBuilder var placeholder: (_ failed: Bool) -> Placeholder
-    @State private var loaded: (key: String, image: PlatformImage)?
-    @State private var failedKey: String?
+    private struct Request: Equatable {
+        let key: String
+        let generation: UUID
+    }
+    @State private var loaded: (request: Request, image: PlatformImage)?
+    @State private var failed: Request?
 
     var body: some View {
+        let request = Request(key: key, generation: library.loader.generation)
         Group {
-            if let img = loaded?.key == key ? loaded?.image : library.loader.cached(key) {
+            if let img = loaded?.request == request ? loaded?.image : library.loader.cached(key) {
                 Image(platform: img).resizable().aspectRatio(contentMode: fit)
             } else {
-                placeholder(failedKey == key)
+                placeholder(failed == request)
             }
         }
-        .task(id: key) {
-            if let img = library.loader.cached(key) { loaded = (key, img); return }
+        .task(id: request) {
+            guard !Task.isCancelled, library.loader.generation == request.generation else { return }
+            if let img = library.loader.cached(key) { loaded = (request, img); return }
             let img = await load(library)
-            guard !Task.isCancelled else { return }
-            if let img { loaded = (key, img) } else { failedKey = key }
+            guard !Task.isCancelled, library.loader.generation == request.generation else { return }
+            if let img { loaded = (request, img) } else { failed = request }
         }
     }
 }

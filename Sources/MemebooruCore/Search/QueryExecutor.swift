@@ -55,7 +55,7 @@ public final class QueryExecutor: @unchecked Sendable {
             switch term {
             case .tag(let name):
                 if let t = try resolve(name) {
-                    if t.id == chainTag?.id { includesChainTag = true }
+                    if t.id == chainTag?.id || t.name == "thread" || t.name == "quoted" { includesChainTag = true }
                     guard firstTime("+t\(t.id)") else { continue }
                     wheres.append("EXISTS (SELECT 1 FROM meme_tag mt WHERE mt.meme_id = m.id AND mt.tag_id = ?)")
                     params.append(t.id)

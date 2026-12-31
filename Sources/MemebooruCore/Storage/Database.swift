@@ -47,7 +47,8 @@ public struct Row {
     public func double(_ i: Int32) -> Double { sqlite3_column_double(stmt, i) }
     public func string(_ i: Int32) -> String {
         guard let c = sqlite3_column_text(stmt, i) else { return "" }
-        return String(cString: c)
+        let bytes = UnsafeBufferPointer(start: c, count: Int(sqlite3_column_bytes(stmt, i)))
+        return String(decoding: bytes, as: UTF8.self)
     }
     public func data(_ i: Int32) -> Data {
         let n = Int(sqlite3_column_bytes(stmt, i))
@@ -72,6 +73,8 @@ public struct Row {
 /// Thin synchronous wrapper over the bundled SQLite. Serialized via a recursive lock, so a
 /// single instance may be shared between threads; transactions nest as SAVEPOINTs.
 public final class Database: @unchecked Sendable {
+    // SQLite sets up process-wide mutexes and its Unix VFS on first open, before per-handle locks apply.
+    private static let openLock = NSLock()
     private var handle: OpaquePointer?
     private let lock = NSRecursiveLock()
     private var savepointDepth = 0
@@ -82,7 +85,7 @@ public final class Database: @unchecked Sendable {
         self.path = path
         var h: OpaquePointer?
         let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX
-        let rc = sqlite3_open_v2(path, &h, flags, nil)
+        let rc = Self.openLock.withLock { sqlite3_open_v2(path, &h, flags, nil) }
         guard rc == SQLITE_OK, let h else {
             let msg = h.map { String(cString: sqlite3_errmsg($0)) } ?? "cannot open"
             if let h { sqlite3_close_v2(h) }
@@ -221,7 +224,7 @@ public final class Database: @unchecked Sendable {
             case .null: brc = sqlite3_bind_null(stmt, idx)
             case .int(let v): brc = sqlite3_bind_int64(stmt, idx, v)
             case .double(let v): brc = sqlite3_bind_double(stmt, idx, v)
-            case .text(let s): brc = sqlite3_bind_text(stmt, idx, s, -1, transient)
+            case .text(let s): brc = sqlite3_bind_text64(stmt, idx, s, UInt64(s.utf8.count), transient, UInt8(SQLITE_UTF8))
             case .blob(let d):
                 brc = d.withUnsafeBytes { buf in
                     sqlite3_bind_blob(stmt, idx, buf.baseAddress, Int32(buf.count), transient)

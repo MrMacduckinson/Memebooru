@@ -55,19 +55,19 @@ struct RootView: View {
         .focusEffectDisabled()   // no native blue focus rings — fields draw their own
         .background(TrafficLightAligner(centerY: Theme.headerHeight / 2))
         .fileImporter(isPresented: $lib.presentFileImporter, allowedContentTypes: [.image, .movie, .audio, .plainText, .folder], allowsMultipleSelection: true) { r in
-            if case .success(let urls) = r { library.stage(urls: urls) }
+            if let urls = library.pickerSelection(r) { library.stage(urls: urls) }
         }
         .fileImporter(isPresented: $lib.presentCollectionPicker, allowedContentTypes: [.folder]) { r in
-            if case .success(let url) = r { library.open(url) }
+            if let url = library.pickerSelection(r) { library.open(url) }
         }
         .alert("Error", isPresented: Binding(get: { library.errorMessage != nil }, set: { if !$0 { library.errorMessage = nil } })) {
             Button("OK") {}
         } message: { Text(library.errorMessage ?? "") }
-        .dropDestination(for: URL.self) { urls, _ in library.stage(urls: urls); return true }
+        .dropDestination(for: URL.self) { urls, _ in library.stage(urls: urls) }
         // Its own view: two file importers on one view don't both work.
         .background {
             Color.clear.fileImporter(isPresented: $lib.presentCombineImporter, allowedContentTypes: [.image], allowsMultipleSelection: true) { r in
-                if case .success(let urls) = r { library.combineFiles(urls) }
+                if let urls = library.pickerSelection(r) { library.combineFiles(urls) }
             }
         }
 
@@ -139,7 +139,7 @@ struct Header: View {
                     }
                     if library.waybackPending > 0 { WaybackStatus() }
                 }
-                AddMenu().zIndex(1)
+                AddMenu(availableHeight: availableHeight).zIndex(1)
                 HeaderLink(title: library.name, image: "PixelCollection", prominent: true, iconOnly: layout.compact) {
                     library.presentCollectionPicker = true
                 }
@@ -271,6 +271,7 @@ struct HeaderMenuRow: View {
     var danger = false
     var trailing: String? = nil
     var highlighted = false
+    var wraps = false
     var height = Space.control
     let action: () -> Void
     @State private var hover = false
@@ -278,7 +279,9 @@ struct HeaderMenuRow: View {
         Button(action: action) {
             HStack(spacing: Space.s) {
                 if let symbol { Image(systemName: symbol).font(.system(size: 12)).frame(width: 16) }
-                Text(title).zfont(12).lineLimit(1)
+                Text(title).zfont(12).lineLimit(wraps ? nil : 1)
+                    .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: wraps)
+                    .padding(.vertical, wraps ? Space.xs : 0)
                 Spacer(minLength: Space.s)
                 if let trailing { Text(trailing).zfont(11).foregroundStyle(Theme.headerMuted) }
             }
@@ -536,19 +539,37 @@ struct UndoBar: View {
 /// "Add ⌄" header menu — a dark dropdown, no native `Menu`.
 struct AddMenu: View {
     @Environment(Library.self) private var library
+    @Environment(\.archiveLayout) private var layout
+    @FocusedValue(\.editingText) private var editingText
+    let availableHeight: CGFloat
     @State private var open = false
     @State private var showTweet = false
     @State private var showText = false
     @State private var deletion: Library.TweetDeletion?
-    @State private var input = ""
+
+    // On compact screens the search field occupies a second header row.
+    private var searchHeight: CGFloat { layout.compact ? Space.control + Space.s : 0 }
+
     var body: some View {
         HeaderLink(title: "Add", image: "PixelAdd", active: open) { open.toggle() }
             .help("Add memes")
-            .overlay(alignment: .topTrailing) {
-                if open { dropdown.offset(y: 40).zIndex(100) }
+            #if os(iOS)
+            .onChange(of: open) {
+                if open {
+                    UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                }
             }
-            .sheet(isPresented: $showTweet) { PromptSheet(title: "Tweet URL", text: $input, placeholder: "https://x.com/user/status/…") { library.importTweet(input); input = "" } }
-            .sheet(isPresented: $showText) { PromptSheet(title: "Text meme", text: $input, placeholder: "Paste text…", multiline: true) { library.stage(text: input); input = "" } }
+            #endif
+            .onChange(of: editingText) { if editingText == true { open = false } }
+            .overlay(alignment: .topTrailing) {
+                if open { dropdown.offset(y: 40 + searchHeight).zIndex(100) }
+            }
+            .sheet(isPresented: $showTweet) {
+                PromptSheet(title: "Tweet URL", placeholder: "https://x.com/user/status/…") { try await library.importTweet($0) }
+            }
+            .sheet(isPresented: $showText) {
+                PromptSheet(title: "Text meme", placeholder: "Paste text…", multiline: true) { try library.stage(text: $0) }
+            }
             .alert("Delete \(plural(deletion?.count ?? 0, "tweet")) from Posts?",
                    isPresented: Binding(get: { deletion != nil }, set: { if !$0 { deletion = nil } }),
                    presenting: deletion) { request in
@@ -560,8 +581,20 @@ struct AddMenu: View {
     }
 
     private var dropdown: some View {
-        HeaderMenuPanel(width: 250) {
-            row("Files or folder…", "folder", trailing: "⌘O") { library.presentFileImporter = true }
+        let width = min(250 * max(1, library.zoom), max(1, layout.width - 2 * layout.gutter - 36))
+        let height = max(44, availableHeight - Theme.headerHeight - searchHeight - Space.l)
+        return HeaderMenuPanel(width: width) {
+            ViewThatFits(in: .vertical) {
+                options
+                ScrollView { options }.frame(height: height)
+            }
+            .frame(maxHeight: height)
+        }
+    }
+
+    private var options: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            row("Files or folder…", "folder", trailing: layout.compact ? nil : "⌘O") { library.presentFileImporter = true }
             row("Combined picture…", "rectangle.split.2x1") { library.presentCombineImporter = true }
             row("Tweet by URL…", "bird") { showTweet = true }
             row("Text…", "text.alignleft") { showText = true }
@@ -582,7 +615,8 @@ struct AddMenu: View {
     }
 
     private func row(_ title: String, _ symbol: String, danger: Bool = false, trailing: String? = nil, _ action: @escaping () -> Void) -> some View {
-        HeaderMenuRow(title: title, symbol: symbol, danger: danger, trailing: trailing) { open = false; action() }
+        HeaderMenuRow(title: title, symbol: symbol, danger: danger, trailing: trailing, wraps: true,
+                      height: layout.compact ? 44 : Space.control) { open = false; action() }
     }
 }
 
@@ -724,27 +758,58 @@ struct SearchBox: View {
 struct PromptSheet: View {
     @Environment(\.compactLayout) private var compact
     let title: String
-    @Binding var text: String
+    @State private var text = ""
+    @State private var submitting = false
+    @State private var failure: String?
     var placeholder = ""
     var multiline = false
-    let onSubmit: () -> Void
+    let onSubmit: @MainActor (String) async throws -> Void
     @Environment(\.dismiss) private var dismiss
+
+    private var canSubmit: Bool { !submitting && text.contains { !$0.isWhitespace } }
+
+    private func submit() {
+        guard canSubmit else { return }
+        submitting = true
+        failure = nil
+        Task {
+            do { try await onSubmit(text); dismiss() }
+            catch { failure = "\(error)"; submitting = false }
+        }
+    }
+
     var body: some View {
+        #if os(iOS)
+        ScrollView { form }
+            .scrollDismissesKeyboard(.interactively)
+            .background(Theme.surface.ignoresSafeArea())
+            .presentationDetents(multiline ? [.large] : [.medium, .large])
+        #else
+        form.frame(minWidth: compact ? nil : 440).background(Theme.surface)
+        #endif
+    }
+
+    private var form: some View {
         VStack(alignment: .leading, spacing: Space.m) {
             Text(title).dfont(20)
             if multiline {
                 TextEditor(text: $text).scrollContentBackground(.hidden).zfont(13).frame(minHeight: 160).fieldChrome()
+                    .accessibilityLabel(title)
             } else {
-                TextField(placeholder, text: $text).textFieldStyle(.plain).zfont(13).fieldChrome().onSubmit { onSubmit(); dismiss() }
+                TextField(placeholder, text: $text).textFieldStyle(.plain).zfont(13).fieldChrome().onSubmit(submit)
+                    .accessibilityLabel(title)
             }
+            if let failure { Text(failure).zfont(13).foregroundStyle(Theme.danger).fixedSize(horizontal: false, vertical: true) }
             HStack(spacing: Space.s) {
+                if submitting { ProgressView().controlSize(.small) }
                 Spacer()
                 GlassButton(title: "Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                GlassButton(title: "Add", prominent: true) { onSubmit(); dismiss() }.keyboardShortcut(.defaultAction).disabled(text.isEmpty)
+                GlassButton(title: "Add", prominent: true, action: submit).keyboardShortcut(.defaultAction).disabled(!canSubmit)
             }
         }
-        .padding(Space.xl).frame(minWidth: compact ? nil : 440)
-        .background(Theme.surface)
+        .disabled(submitting)
+        .interactiveDismissDisabled(submitting)
+        .padding(Space.xl)
         .preferredColorScheme(.light)
     }
 }

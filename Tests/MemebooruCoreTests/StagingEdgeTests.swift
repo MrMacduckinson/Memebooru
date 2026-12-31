@@ -3,6 +3,17 @@ import Testing
 @testable import MemebooruCore
 
 @Suite struct StagingEdgeTests {
+    @Test func embeddedNulDoesNotTruncateTextOrContext() throws {
+        let t = try TempCollection(), s = t.collection.staging
+        let text = "🍎\0after\0the end", context = "before\0после"
+        let item = try s.add(text: text, source: "test", context: context)
+        let draft = try #require(try s.get(item.id))
+        #expect(draft.textVerbatim == text && draft.context == context)
+        let post = try s.commit(item.id)
+        let saved = try #require(try t.collection.memes.get(post.id))
+        #expect(saved.textVerbatim == text && saved.context == context)
+    }
+
     private func stagingEntries(_ c: Collection) throws -> Set<String> {
         Set(try FileManager.default.contentsOfDirectory(atPath: c.stagingURL.path).filter { !$0.hasPrefix(".") })
     }
@@ -98,6 +109,20 @@ import Testing
         #expect(throws: (any Error).self) { try c.staging.add(file: src, source: "test", extras: [extra]) }
         #expect(try c.staging.count() == 0)
         #expect(try stagingEntries(c) == before)
+    }
+
+    @Test func ignoredInsertIsReportedAsSkippedAndLeavesNoDraftFolder() throws {
+        let t = try TempCollection(), c = t.collection
+        let file = try t.file("input.jpg", "picture")
+        try c.db.exec("""
+            CREATE TEMP TRIGGER skip_import BEFORE INSERT ON staged
+            BEGIN SELECT RAISE(IGNORE); END
+            """)
+        let report = try FolderImporter(staging: c.staging).importFiles([file])
+        #expect(report.staged.isEmpty && report.skipped.map(\.0) == [file])
+        #expect(try c.staging.count() == 0)
+        #expect(try stagingEntries(c).isEmpty)
+        #expect(try Data(contentsOf: file) == Data("picture".utf8))
     }
 
     @Test func unsupportedTypesAreRejected() throws {
@@ -261,6 +286,201 @@ import Testing
         #expect(try c.staging.count() == 0)
     }
 
+    @Test(arguments: ["jpg", "bmp"])
+    func changedDraftCannotBeCommittedOrConverted(ext: String) throws {
+        let t = try TempCollection(), c = t.collection
+        let s = StagingArea(collection: c, analyzer: FakePlatform.analyzer)
+        let input = FakePictures.data("h")
+        let draft = try s.add(file: t.file("test.\(ext)", input), source: "test")
+        let file = s.fileURL(draft)
+        try FakePictures.data("v").write(to: file)
+        #expect(throws: CollectionError.self) { try s.commit(draft.id) }
+        #expect(try s.get(draft.id) == draft)
+        #expect(try c.memes.count() == 0)
+        #expect(try Data(contentsOf: file) == FakePictures.data("v"))
+        try input.write(to: file)
+        let post = try s.commit(draft.id)
+        let primary = try #require(try c.memes.primaryAsset(of: post.id))
+        #expect((primary.sourceSHA256 ?? primary.sha256) == draft.sha256)
+    }
+
+    @Test func corruptStoredCopyKeepsTheStagedOriginalForRetry() throws {
+        let t = try TempCollection(), c = t.collection
+        let draft = try c.staging.add(text: "original", source: "test")
+        let file = c.staging.fileURL(draft)
+        let stored = try c.media.put(file)
+        try Data("damaged!".utf8).write(to: stored.url)
+        #expect(throws: CollectionError.self) { try c.commitStaged([draft]) }
+        #expect(try c.staging.get(draft.id) == draft)
+        #expect(try MediaStore.sha256(of: file) == draft.sha256)
+        #expect(try c.memes.count() == 0 && c.undo.lastUndoable() == nil)
+        try FileManager.default.removeItem(at: stored.url)
+        try c.commitStaged([draft])
+        #expect(try MediaStore.sha256(of: stored.url) == draft.sha256)
+    }
+
+    @Test func ignoredDeleteCannotLeaveARecordWithoutItsFiles() throws {
+        let t = try TempCollection(), c = t.collection
+        let draft = try c.staging.add(text: "only copy", source: "test")
+        try c.db.exec("""
+            CREATE TEMP TRIGGER skip_removal BEFORE DELETE ON staged
+            BEGIN SELECT RAISE(IGNORE); END
+            """)
+        #expect(throws: CollectionError.self) { try c.staging.commit(draft.id) }
+        #expect(throws: CollectionError.self) { try c.staging.discard(draft.id) }
+        #expect(throws: CollectionError.self) { try c.discardStaged([draft]) }
+        #expect(try c.staging.get(draft.id) == draft)
+        #expect(try c.memes.count() == 0 && c.undo.lastUndoable() == nil)
+        #expect(try MediaStore.sha256(of: c.staging.fileURL(draft)) == draft.sha256)
+        try c.db.exec("DROP TRIGGER skip_removal")
+        _ = try c.staging.commit(draft.id)
+        #expect(try c.memes.count() == 1 && c.staging.count() == 0)
+    }
+
+    @Test func missingOriginalDoesNotFinalizeACrop() throws {
+        let t = try TempCollection(), c = t.collection
+        let s = StagingArea(collection: c, analyzer: FakePlatform.analyzer)
+        let data = FakePictures.data("h")
+        let item = try s.add(file: t.file("image.png", data), source: "test")
+        let draft = try s.applyEdit(item.id, MediaEdit(crop: PixelRect(x: 1, y: 1, width: 20, height: 20)))
+        let original = try #require(s.original(draft))
+        try FileManager.default.removeItem(at: original)
+        #expect(throws: CollectionError.self) { try s.commit(draft.id) }
+        #expect(try s.get(draft.id) == draft)
+        try data.write(to: original)
+        let post = try s.commit(draft.id)
+        #expect(try c.memes.asset(of: post.id, role: .original)?.sha256 == item.sha256)
+    }
+
+    @Test func ignoredCropUpdateKeepsTheOriginalFileAndMetadataTogether() throws {
+        let t = try TempCollection(), c = t.collection
+        let s = StagingArea(collection: c, analyzer: FakePlatform.analyzer)
+        let draft = try s.add(file: t.file("photo.png", FakePictures.data("h")), source: "test")
+        try c.db.exec("""
+            CREATE TEMP TRIGGER skip_crop BEFORE UPDATE OF sha256 ON staged
+            BEGIN SELECT RAISE(IGNORE); END
+            """)
+        let crop = MediaEdit(crop: PixelRect(x: 1, y: 1, width: 20, height: 20))
+        #expect(throws: CollectionError.self) { try s.applyEdit(draft.id, crop) }
+        #expect(try s.get(draft.id) == draft)
+        #expect(try MediaStore.sha256(of: s.fileURL(draft)) == draft.sha256)
+        #expect(s.original(draft) == nil)
+    }
+
+    @Test(arguments: [false, true])
+    func everyPartSurvivesReorderingAndSplitRejectsLostOrReplacedParts(legacy: Bool) throws {
+        let t = try TempCollection(), s = StagingArea(collection: t.collection, analyzer: FakePlatform.analyzer)
+        let ids = try ["h", "v", "c"].map { name in
+            try s.add(file: t.file(name + ".png", FakePictures.data(Character(name))), source: "test").id
+        }
+        let combined = try s.combine(ids)
+        if legacy { try t.collection.db.run("UPDATE staged SET attachment_hashes = NULL WHERE id = ?", [combined.id]) }
+        let draft = try s.recombine(combined.id, layout: CompositeLayout(.column), order: [1, 2, 0])
+        #expect(draft.attachmentHashes?.count == 3)
+        let last = try #require(s.parts(draft).last)
+        try FileManager.default.removeItem(at: last)
+        #expect(throws: (any Error).self) { try s.commit(draft.id) }
+        #expect(throws: (any Error).self) { try s.split(draft.id) }
+        #expect(throws: (any Error).self) { try s.recombine(draft.id, layout: CompositeLayout(.row)) }
+        try FakePictures.data("v").write(to: last)
+        #expect(throws: (any Error).self) { try s.split(draft.id) }
+        #expect(throws: (any Error).self) { try s.commit(draft.id) }
+        #expect(try s.get(draft.id) == draft)
+        try FakePictures.data("h").write(to: last)
+        let restored = try s.split(draft.id)
+        #expect(try restored.map { try Data(contentsOf: s.fileURL($0)) } == ["v", "c", "h"].map { FakePictures.data(Character($0)) })
+    }
+
+    @Test(arguments: [false, true])
+    func aReplacedOriginalCannotBeUsedForAnotherCropOrUndo(legacy: Bool) throws {
+        let t = try TempCollection(), s = StagingArea(collection: t.collection, analyzer: FakePlatform.analyzer)
+        let item = try s.add(file: t.file("image.png", FakePictures.data("h")), source: "test")
+        if legacy { try t.collection.db.run("UPDATE staged SET attachment_hashes = NULL WHERE id = ?", [item.id]) }
+        let edit = MediaEdit(crop: PixelRect(x: 2, y: 1, width: 20, height: 20))
+        let crop = try s.applyEdit(item.id, edit)
+        #expect(crop.attachmentHashes?.values.first == item.sha256)
+        let original = try #require(s.original(crop))
+        try FakePictures.data("v").write(to: original)
+        #expect(throws: CollectionError.self) { try s.applyEdit(item.id, edit) }
+        #expect(throws: CollectionError.self) { try s.applyEdit(item.id, nil) }
+        #expect(throws: CollectionError.self) { try s.commit(item.id) }
+        #expect(try s.get(item.id) == crop)
+        try FakePictures.data("h").write(to: original)
+        #expect(try s.applyEdit(item.id, nil).sha256 == item.sha256)
+    }
+
+    @Test func oldDraftsWithNoInventoryKeepTheirExistingAttachments() throws {
+        let t = try TempCollection(), s = t.collection.staging
+        let m = try t.file("photo.jpg", "first")
+        let draft = try s.add(file: t.file("tweet.json", "{}"), source: "test", kind: .tweet,
+                              extras: [StagedExtra(role: .media, order: 0, url: m)])
+        try t.collection.db.run("UPDATE staged SET attachment_hashes = NULL WHERE id = ?", [draft.id])
+        let old = try #require(try s.get(draft.id))
+        #expect(old.attachmentHashes == nil)
+        let post = try s.commit(old.id)
+        let attachment = try #require(try t.collection.memes.asset(of: post.id, role: .media))
+        #expect(try MediaStore.sha256(of: m) == attachment.sha256)
+    }
+
+    @Test func aLinkCannotReplaceAStagedFileEvenWhenItsBytesMatch() throws {
+        let t = try TempCollection(), s = StagingArea(collection: t.collection, analyzer: FakePlatform.analyzer)
+        let file = try t.file("photo.bmp", FakePictures.data("h"))
+        let draft = try s.add(file: file, source: "test")
+        let fm = FileManager.default
+        try fm.removeItem(at: s.fileURL(draft))
+        try fm.createSymbolicLink(at: s.fileURL(draft), withDestinationURL: file)
+        #expect(throws: CollectionError.self) { try s.commit(draft.id, convert: true) }
+        #expect(try s.get(draft.id) == draft)
+
+        try fm.removeItem(at: s.fileURL(draft))
+        try fm.copyItem(at: file, to: s.fileURL(draft))
+        let edited = try s.applyEdit(draft.id, MediaEdit(crop: PixelRect(x: 0, y: 1, width: 20, height: 20)))
+        let original = try #require(s.original(edited))
+        try t.collection.db.run("UPDATE staged SET attachment_hashes = NULL WHERE id = ?", [draft.id])
+        try fm.removeItem(at: original)
+        try fm.createSymbolicLink(at: original, withDestinationURL: file)
+        #expect(throws: CollectionError.self) { try s.applyEdit(draft.id, nil) }
+        #expect(throws: CollectionError.self) { try s.commit(draft.id, convert: false) }
+        #expect(try MediaStore.sha256(of: file) == draft.sha256)
+    }
+
+    @Test func lostTweetMediaDoesNotPublishAnIncompletePost() throws {
+        let t = try TempCollection(), s = t.collection.staging
+        let media = try t.file("one.jpg", "first")
+        let draft = try s.add(file: t.file("post.json", "{}"), source: "test", kind: .tweet,
+                              extras: [StagedExtra(role: .media, order: 0, url: media)])
+        let attached = try #require(s.extras(draft).first?.url)
+        try FileManager.default.removeItem(at: attached)
+        #expect(throws: CollectionError.self) { try s.commit(draft.id) }
+        #expect(try s.get(draft.id) == draft)
+        try FileManager.default.copyItem(at: media, to: attached)
+        let post = try s.commit(draft.id)
+        #expect(try t.collection.memes.assets(of: post.id).count == 2)
+    }
+
+    @Test func missingPartAndIgnoredAttachmentWriteLeaveCombinedDraftRetryable() throws {
+        let t = try TempCollection(), c = t.collection
+        let s = StagingArea(collection: c, analyzer: FakePlatform.analyzer)
+        let a = try s.add(file: t.file("a.png", FakePictures.data("h")), source: "test")
+        let b = try s.add(file: t.file("b.png", FakePictures.data("v")), source: "test")
+        let draft = try s.combine([a.id, b.id], undoable: false)
+        let part = try #require(s.parts(draft).first)
+        try FileManager.default.removeItem(at: part)
+        #expect(throws: CollectionError.self) { try s.commit(draft.id) }
+        try FakePictures.data("h").write(to: part)
+        try c.db.exec("""
+            CREATE TEMP TRIGGER skip_part BEFORE INSERT ON asset WHEN NEW.role = 'part'
+            BEGIN SELECT RAISE(IGNORE); END
+            """)
+        #expect(throws: CollectionError.self) { try s.commit(draft.id) }
+        #expect(try s.get(draft.id) == draft)
+        #expect(try c.memes.count() == 0)
+        #expect(try s.parts(draft).map { try MediaStore.sha256(of: $0) } == [a.sha256, b.sha256])
+        try c.db.exec("DROP TRIGGER skip_part")
+        let post = try s.commit(draft.id)
+        #expect(try c.parts(of: post.id).map(\.sha256) == [a.sha256, b.sha256])
+    }
+
     @Test func bulkCommitStopsAtAVanishedFileAndKeepsAnHonestUndoStep() throws {
         let t = try TempCollection()
         let c = t.collection
@@ -312,6 +532,21 @@ import Testing
         #expect(c.media.exists(sha256: item.sha256, ext: "jpg"))
         // Undoing the discard again is not possible: the batch is spent.
         #expect(try c.undo.lastUndoable() == nil)
+    }
+
+    @Test func ignoredRestoreCanBeRetriedWithAttachmentsIntact() throws {
+        let t = try TempCollection(), c = t.collection
+        let item = try c.staging.add(file: t.file("text.json", "{}"), source: "test", kind: .tweet,
+                                     extras: [StagedExtra(role: .media, order: 0, url: try t.file("one.jpg", "first"))])
+        try c.discardStaged([item])
+        try c.db.exec("CREATE TEMP TRIGGER skip_restore BEFORE INSERT ON staged BEGIN SELECT RAISE(IGNORE); END")
+        #expect(throws: CollectionError.self) { try c.undoLast() }
+        #expect(try c.staging.get(item.id) == nil)
+        try c.db.exec("DROP TRIGGER skip_restore")
+        _ = try c.undoLast()
+        #expect(try c.staging.get(item.id) == item)
+        let attachment = try #require(c.staging.extras(item).first)
+        #expect(try Data(contentsOf: attachment.url) == Data("first".utf8))
     }
 
     @Test func failedDiscardDoesNotMoveTheOnlyCopy() throws {

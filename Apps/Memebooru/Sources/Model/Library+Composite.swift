@@ -148,13 +148,21 @@ extension Library {
 
     /// A combined staged item back into its pictures (one undo step).
     func splitStaged(_ item: StagedItem) {
-        guard let staging else { return }
-        do {
-            let parts = try staging.split(item.id)
-            reloadStaging()
-            showUndo("Split into \(parts.count) pictures")
-            openStaged = parts.first?.id
-        } catch { errorMessage = "\(error)" }
+        guard busy == nil, let staging else { return }
+        let previous = openStaged
+        busy = "Splitting pictures…"
+        Task {
+            let result = await MediaLoader.run { Result { try staging.split(item.id) } }
+            guard self.staging === staging else { return }
+            busy = nil
+            do {
+                let parts = try result.get()
+                let stillHere = openStaged == previous
+                reloadStaging()
+                showUndo("Split into \(parts.count) pictures")
+                if stillHere { openStaged = parts.first?.id }
+            } catch { errorMessage = "\(error)" }
+        }
     }
 
     /// "Add › Combined picture…": stage the chosen files, then lay them out.

@@ -48,6 +48,35 @@ private final class Counter: @unchecked Sendable {
         #expect(calls.value == 3)
     }
 
+    @Test func resettingWhileADecoderRunsSeparatesSameKeyRequests() async {
+        let loader = MediaLoader()
+        let started = AsyncStream<Void>.makeStream()
+        let release = DispatchSemaphore(value: 0)
+        let old = Task { @MainActor in
+            await loader.image("poster") {
+                started.continuation.yield(())
+                started.continuation.finish()
+                _ = release.wait(timeout: .now() + 5)
+                return Self.image()
+            } != nil
+        }
+        for await _ in started.stream { break }
+        loader.forgetAll()
+        let calls = Counter()
+        let result = await loader.image("poster") { calls.bump(); return nil }
+        release.signal()
+        #expect(result == nil)
+        #expect(calls.value == 1)
+        #expect(await old.value == false)
+        await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+            MediaLoader.queue.addBarrierBlock { c.resume() }
+        }
+        await Task.yield()
+        #expect(loader.cached("poster") == nil)
+        let retry = await loader.image("poster") { Self.image() }
+        #expect(retry != nil)
+    }
+
     @Test func scrolledAwayRequestsLeaveTheQueue() async throws {
         let loader = MediaLoader()
         let gate = DispatchSemaphore(value: 0)
@@ -114,6 +143,55 @@ private final class Counter: @unchecked Sendable {
         #expect(loader.firstFrame("other") == nil)
         loader.forgetAll()
         #expect(loader.firstFrame("clip") == nil)
+    }
+
+    @Test func videoCropTrimAndUndoKeepTheOriginalAcrossCommit() async throws {
+        let f = try AppFixture(); defer { f.tearDown() }
+        guard f.library.canConvert else { return }
+        let url = f.dir.deletingLastPathComponent().appendingPathComponent("source.mp4")
+        try await Self.writeTestVideo(to: url)
+        let staging = f.staging
+        let item = try await MediaLoader.run { Result { try staging.add(file: url, source: "test") } }.get()
+        let edit = MediaEdit(crop: PixelRect(x: 10, y: 20, width: 240, height: 160),
+                             trim: TimeRange(startMs: 300, endMs: 1400))
+        f.library.reloadStaging()
+        f.library.applyEdit(.staged(item.id), edit)
+        try await f.eventually("crop and trim") { f.library.busy == nil }
+        #expect(f.library.errorMessage == nil)
+        let draft = try #require(f.library.stagedItems.first)
+        #expect(draft.edit == edit)
+        #expect(draft.info.width == 240 && draft.info.height == 160)
+        #expect(abs((draft.info.durationMs ?? 0) - 1100) <= 100)
+        let post = try await MediaLoader.run { Result { try staging.commit(item.id) } }.get()
+        let files = f.library.formats(of: post.id)
+        #expect(files.primary?.edit == edit && files.original?.sha256 == item.sha256)
+        f.library.applyEdit(.meme(post.id), nil)
+        try await f.eventually("video undo") { f.library.busy == nil }
+        #expect(f.library.errorMessage == nil)
+        let restored = try #require(f.library.primaryAsset(of: post.id))
+        #expect(restored.width == 320 && restored.height == 240 && restored.edit == nil)
+        let actual = try #require(f.library.fileURL(restored))
+        #expect(try Data(contentsOf: actual) == Data(contentsOf: url))
+    }
+
+    @Test func trimPreviewIgnoresEndOfAnEarlierAudition() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).mp4")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try await Self.writeTestVideo(to: url)
+        let preview = TrimPreview()
+        defer { preview.stop() }
+        preview.play(url, range: TimeRange(startMs: 200, endMs: 400))
+        let first = try #require(preview.player.currentItem)
+        preview.play(url, range: TimeRange(startMs: 500, endMs: 1400))
+        let second = try #require(preview.player.currentItem)
+        preview.ended(first)
+        #expect(preview.playingRange == TimeRange(startMs: 500, endMs: 1400))
+        #expect(preview.playing && preview.player.currentItem === second)
+        #expect(preview.playhead == 500)
+        #expect(second.forwardPlaybackEndTime == CMTime(value: 1400, timescale: 1000))
+        preview.ended(second)
+        #expect(preview.playingRange == nil)
+        #expect(!preview.playing && preview.player.currentItem == nil && preview.playhead == nil)
     }
 
     #if os(macOS)
@@ -282,6 +360,30 @@ private final class Counter: @unchecked Sendable {
 
 @MainActor
 @Suite struct LayoutMathTests {
+    @Test func panningTheZoomedCropOutOfTheCanvasHasNoInvertedGrid() {
+        #expect(CropEditor.gridLines(origin: -1_000, extent: 120, scale: 10, pixels: 64) == nil)
+        #expect(CropEditor.gridLines(origin: 200, extent: 120, scale: 10, pixels: 64) == nil)
+        #expect(CropEditor.gridLines(origin: 125, extent: 120, scale: 10, pixels: 64) == nil)
+        #expect(CropEditor.gridLines(origin: -18, extent: 120, scale: 10, pixels: 64) == (1...14))
+        #expect(CropEditor.gridLines(origin: 0, extent: 120, scale: 10, pixels: 5) == (0...5))
+    }
+
+    @Test func croppingPreservesPreviousTrimIfDurationCouldNotBeRead() {
+        let saved = TimeRange(startMs: 100, endMs: 900)
+        let all = TimeRange(startMs: 0, endMs: 1000)
+        #expect(CropEditor.trimToKeep(all, duration: 0, previous: saved) == saved)
+        #expect(CropEditor.trimToKeep(all, duration: 1000, previous: saved) == nil)
+        #expect(CropEditor.trimToKeep(saved, duration: 1000, previous: nil) == saved)
+    }
+
+    @Test func trimHandleCanReachTheExactEndAndSkipsZeroWidth() {
+        // 100 / (100 / 11) rounds down to 10 on the old path.
+        #expect(TrimBar.time(at: 100, width: 100, duration: 11) == 11)
+        #expect(TrimBar.time(at: -1, width: 100, duration: 29) == 0)
+        #expect(TrimBar.time(at: 50, width: 100, duration: 1001) == 500)
+        #expect(TrimBar.time(at: 1, width: 0, duration: 1001) == nil)
+    }
+
     @Test func fittingKeepsTheShapeInsideTheBox() {
         let box = CGSize(width: 200, height: 150)
         #expect(StagedArt.fit(2, in: box) == CGSize(width: 200, height: 100))       // wide: full width

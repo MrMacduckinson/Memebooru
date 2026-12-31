@@ -35,7 +35,7 @@ extension Library {
 
     /// Edits in the background; the page shows the result when it lands.
     func applyEdit(_ target: EditTarget, _ edit: MediaEdit?) {
-        guard let staging, let c = collection else { return }
+        guard busy == nil, let staging, let c = collection else { return }
         editTarget = nil
         busy = edit == nil ? "Restoring the original…" : "Cropping…"
         let analyzer = analyzer

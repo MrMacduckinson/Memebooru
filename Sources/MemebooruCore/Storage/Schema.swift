@@ -222,6 +222,10 @@ public enum Schema {
         ALTER TABLE asset ADD COLUMN edit TEXT;
         ALTER TABLE staged ADD COLUMN edit TEXT;
         """,
+        // v10 — filenames and SHA-256 hashes of attachments in new drafts. Older drafts keep NULL.
+        """
+        ALTER TABLE staged ADD COLUMN attachment_hashes TEXT;
+        """,
     ]
 
     public static var currentVersion: Int { migrations.count }

@@ -380,7 +380,7 @@ struct StagedRow: View {
     private var actions: some View {
         HStack(spacing: Space.s) {
             GlassButton(title: item.willConvert && library.canConvert ? "Convert & commit" : "Commit", prominent: true) {
-                if let saved = library.saveStagedEditor(item) { library.commit(saved) }
+                library.commit(item)
             }
             .accessibilityIdentifier("row.commit")
             GlassIconButton(symbol: "trash", tint: Theme.danger) { library.discard(item) }

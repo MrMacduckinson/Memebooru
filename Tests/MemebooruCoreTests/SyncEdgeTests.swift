@@ -97,6 +97,155 @@ private func sync(_ a: Collection, _ b: Collection, code: String = "1") async th
         #expect(try visible(a.collection) == visible(b.collection))
     }
 
+    @Test func mergingTransfersLinkClocksAndRejectsLateOlderEdits() throws {
+        let a = try TempCollection(), b = try TempCollection(), c = a.collection
+        let old = try c.tags.create("old", kind: .normal)
+        let target = try c.tags.create("target", kind: .normal)
+        let kept = Meme(kind: .image), removed = Meme(kind: .image)
+        try c.memes.insert(kept, tags: [old.name])
+        try c.memes.insert(removed, tags: [old.name])
+        try c.memes.removeTag(removed.id, old.name)
+        let addClock = try #require(try c.oplog.fieldClock("meme_tag", kept.id.rawValue, old.name))
+        let removeClock = try #require(try c.oplog.fieldClock("meme_tag", removed.id.rawValue, old.name))
+        let before = try c.oplog.count()
+        try c.tags.merge(old, into: target)
+        #expect(try c.oplog.count() == before + 1)
+        try exchange(c, b.collection)
+        for replica in [c, b.collection] {
+            #expect(try replica.oplog.fieldClock("meme_tag", kept.id.rawValue, target.name) == addClock)
+            #expect(try replica.oplog.fieldClock("meme_tag", removed.id.rawValue, target.name) == removeClock)
+            #expect(try replica.oplog.fieldClock("meme_tag", kept.id.rawValue, old.name) == nil)
+            let stale = [kept, removed].enumerated().map { n, m in
+                Op(opID: "late-\(n)", deviceID: "late", hlc: HLC(wall: 1, counter: n, device: "late"),
+                   entity: "meme_tag", entityID: m.id.rawValue, field: old.name, value: n == 0 ? "remove" : "add")
+            }
+            #expect(try OpApplier(collection: replica).apply(stale).stale == 2)
+            #expect(try replica.ids("target") == [kept.id])
+        }
+    }
+
+    @Test func earlierRemovalOnlyAffectsOneSpellingBeforeMerge() throws {
+        let a = try TempCollection(), b = try TempCollection(), c = a.collection
+        let source = try c.tags.create("source", kind: .normal)
+        let target = try c.tags.create("target", kind: .normal)
+        let both = Meme(kind: .image), onlySource = Meme(kind: .image)
+        try c.memes.insert(both, tags: [source.name, target.name])
+        try c.memes.insert(onlySource, tags: [source.name])
+        try exchange(c, b.collection)
+        try c.memes.removeTag(both.id, source.name)
+        try c.memes.removeTag(onlySource.id, source.name)
+        try c.tags.merge(source, into: target)
+        let ops = try c.oplog.ops(missingFrom: b.collection.oplog.vector())
+        let replay = OpApplier(collection: b.collection)
+        #expect(ops.filter { $0.value == "add" }.map(\.entityID) == [both.id.rawValue])
+        for op in ops.reversed() {
+            #expect(try replay.apply([op]).failed == 0)
+        }
+        for replica in [c, b.collection] {
+            #expect(try replica.ids("target") == [both.id])
+        }
+    }
+
+    @Test func removingBothNamesBeforeMergeCannotResurrectEither() throws {
+        let a = try TempCollection(), b = try TempCollection(), c = a.collection
+        let source = try c.tags.create("source", kind: .normal)
+        let target = try c.tags.create("target", kind: .normal)
+        let m = Meme(kind: .image)
+        try c.memes.insert(m, tags: [source.name, target.name])
+        try exchange(c, b.collection)
+        try c.memes.removeTag(m.id, source.name)
+        try c.memes.removeTag(m.id, target.name)
+        try c.tags.merge(source, into: target)
+        let ops = try c.oplog.ops(missingFrom: b.collection.oplog.vector())
+        let replay = OpApplier(collection: b.collection)
+        // Receive the target removal before the merge, then the delayed source removal.
+        try #require(ops.count >= 3)
+        for op in [ops[1], ops[2], ops[0]] + Array(ops.dropFirst(3)) {
+            #expect(try replay.apply([op]).failed == 0)
+        }
+        #expect(try b.collection.memes.tags(of: m.id).isEmpty)
+        try c.memes.addTag(m.id, target.name)
+        try exchange(c, b.collection)
+        #expect(try b.collection.ids(source.name) == [m.id])
+    }
+
+    @Test func newerRemovalSurvivesDelayedMergeAndLaterReaddWins() throws {
+        let a = try TempCollection(), b = try TempCollection(), c = a.collection
+        let source = try c.tags.create("source", kind: .normal)
+        let target = try c.tags.create("target", kind: .normal)
+        let removed = Meme(kind: .image), restored = Meme(kind: .image), kept = Meme(kind: .image)
+        for m in [removed, restored, kept] { try c.memes.insert(m, tags: [source.name, target.name]) }
+        try c.memes.removeTag(kept.id, target.name)  // Independent names before the merge.
+        try exchange(c, b.collection)
+        try c.tags.merge(source, into: target)
+        try c.memes.removeTag(removed.id, target.name)
+        try c.memes.removeTag(restored.id, target.name)
+        try c.memes.addTag(restored.id, target.name)
+        let ops = try c.oplog.ops(missingFrom: b.collection.oplog.vector())
+        let replay = OpApplier(collection: b.collection)
+        #expect(try replay.apply(ops.filter { $0.entity == "meme_tag" }).failed == 0)
+        #expect(try replay.apply(ops.filter { $0.field == "merge" }).applied == 1)
+        for replica in [c, b.collection] {
+            #expect(Set(try replica.ids("source")) == [restored.id, kept.id])
+        }
+    }
+
+    @Test func offlineMergeRespectsTheWinningRemovalFromEitherWriter() throws {
+        let a = try TempCollection(), b = try TempCollection()
+        let source = try a.collection.tags.create("source", kind: .normal)
+        let target = try a.collection.tags.create("target", kind: .normal)
+        let local = Meme(kind: .image), remote = Meme(kind: .image)
+        for m in [local, remote] { try a.collection.memes.insert(m, tags: [source.name]) }
+        try exchange(a.collection, b.collection)
+        try b.collection.memes.addTag(local.id, target.name)
+        try b.collection.memes.addTag(remote.id, target.name)
+        try b.collection.memes.removeTag(remote.id, target.name)
+        // Establish the write order without delivering either device's offline edits yet.
+        a.collection.clock.observe(try #require(try b.collection.oplog.latestHLC()))
+        try a.collection.memes.removeTag(local.id, source.name)
+        try a.collection.tags.merge(source, into: target)
+        try exchange(a.collection, b.collection)
+        for replica in [a.collection, b.collection] {
+            #expect(try replica.ids(target.name).isEmpty)
+            #expect(try replica.tags.resolve(source.name)?.name == target.name)
+        }
+    }
+
+    @Test func legacySingleWriterMergePreservesUnionWithoutExplicitAdd() throws {
+        let a = try TempCollection(), b = try TempCollection()
+        let source = try a.collection.tags.create("source", kind: .normal)
+        let target = try a.collection.tags.create("target", kind: .normal)
+        let m = Meme(kind: .image)
+        try a.collection.memes.insert(m, tags: [source.name, target.name])
+        try a.collection.memes.removeTag(m.id, target.name)
+        try a.collection.tags.merge(source, into: target)
+        let ops = try a.collection.oplog.allOps()
+        let merge = try #require(ops.firstIndex { $0.field == "merge" })
+        let legacy = Array(ops[...merge])
+        #expect(try OpApplier(collection: b.collection).apply(legacy).failed == 0)
+        #expect(try b.collection.memes.tags(of: m.id).map(\.name) == [target.name])
+    }
+
+    @Test func delayedMergeFollowsRenamedTargetWithoutRecreatingOldName() throws {
+        let a = try TempCollection(), b = try TempCollection(), c = a.collection
+        let source = try c.tags.create("source", kind: .normal)
+        let target = try c.tags.create("target", kind: .meta)
+        let m = Meme(kind: .image)
+        try c.memes.insert(m, tags: [source.name])
+        try exchange(c, b.collection)
+        try c.tags.merge(source, into: target)
+        let renamed = try c.tags.rename(target, to: "renamed")
+        let ops = try c.oplog.ops(missingFrom: b.collection.oplog.vector())
+        let replay = OpApplier(collection: b.collection)
+        for op in ops.reversed() {
+            #expect(try replay.apply([op]).applied == 1)
+        }
+        #expect(try b.collection.tags.resolve(target.name) == nil)
+        #expect(try b.collection.tags.resolve(source.name)?.name == renamed.name)
+        #expect(try b.collection.tags.get(name: renamed.name)?.kind == .meta)
+        #expect(try b.collection.ids(renamed.name) == [m.id])
+    }
+
     @Test func aliasesSync() throws {
         let a = try TempCollection(), b = try TempCollection()
         let m = Meme(kind: .image)

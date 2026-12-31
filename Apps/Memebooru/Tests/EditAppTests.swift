@@ -2,15 +2,74 @@ import Foundation
 import CoreGraphics
 import ImageIO
 import Testing
-#if os(macOS)
 import SwiftUI
-#endif
 import MemebooruCore
 @testable import Memebooru
 
 /// Cropping the way the editor sheet does it.
 @MainActor
 @Suite(.serialized) struct EditAppTests {
+    #if os(macOS)
+    @Test func applyingWhileTypingUsesTheFocusedMargin() async throws {
+        let f = try AppFixture(); defer { f.tearDown() }
+        let item = try framed(f)
+        f.library.reloadStaging()
+        f.library.editTarget = .staged(item.id)
+        let view = NSHostingView(rootView: EditSheet(target: .staged(item.id)).environment(f.library))
+        let window = NSWindow(contentRect: NSRect(x: -3000, y: 0, width: 980, height: 680),
+                              styleMask: .titled, backing: .buffered, defer: false)
+        window.alphaValue = 0
+        defer { window.orderOut(nil); window.contentView = nil }
+        window.contentView = view
+        window.makeKeyAndOrderFront(nil)
+        func firstField(_ v: NSView) -> NSTextField? {
+            if let field = v as? NSTextField, field.isEditable { return field }
+            for child in v.subviews { if let field = firstField(child) { return field } }
+            return nil
+        }
+        try await f.eventually("automatic crop") { firstField(view)?.stringValue == "10" }
+        let left = try #require(firstField(view))
+        try #require(window.makeFirstResponder(left))
+        try await f.eventually("active field") { left.currentEditor() != nil }
+        let editor = try #require(left.currentEditor() as? NSTextView)
+        editor.insertText("18", replacementRange: NSRange(location: 0, length: 2))
+        try await f.eventually("typed margin") { left.stringValue == "18" }
+        try #require(editor === window.firstResponder)
+        // Send the click only to this offscreen window, without leaving the field or pressing Return.
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            let event = try #require(NSEvent.mouseEvent(with: type, location: NSPoint(x: view.bounds.width - 64, y: 40),
+                modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 1, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0))
+            window.sendEvent(event)
+        }
+        try await f.eventually("Apply") { f.library.editTarget == nil && f.library.busy == nil }
+        #expect(f.library.errorMessage == nil)
+        let saved = try f.staging.get(item.id)?.edit?.crop
+        #expect(saved == PixelRect(x: 18, y: 10, width: 52, height: 40))
+    }
+
+    @Test func editorSheetSizesAreIndependentOfTheParentWindow() throws {
+        let f = try AppFixture(); defer { f.tearDown() }
+        let staged = try f.picture("crop.png")
+        let other = try f.picture("other.png")
+        f.library.reloadStaging()
+        func size(_ sheet: some View, parentWidth: CGFloat) -> CGSize {
+            NSHostingView(rootView: sheet
+                .environment(f.library)
+                .environment(\.archiveLayout, ArchiveLayout(width: parentWidth))).fittingSize
+        }
+        let crop = EditSheet(target: .staged(staged.id))
+        let combine = CompositeEditor(target: .new([staged.id, other.id]))
+        let regularCrop = size(crop, parentWidth: 1280)
+        let regularCombine = size(combine, parentWidth: 1280)
+        #expect(regularCrop.width >= 980 && regularCombine.width >= 900)
+        for width in [CGFloat(750), 480] {
+            #expect(size(crop, parentWidth: width) == regularCrop)
+            #expect(size(combine, parentWidth: width) == regularCombine)
+        }
+    }
+    #endif
+
     @Test func exportsOnlyReplaceTheConfirmedFile() throws {
         let f = try AppFixture(); defer { f.tearDown() }
         let item = try f.picture("a.png")
@@ -120,6 +179,37 @@ import MemebooruCore
         try await f.eventually("the crop") { (try f.collection.memes.primaryAsset(of: meme.id))?.width == 60 }
         #expect(f.library.aspect(for: try #require(f.library.meme(meme.id))) == 1.5)
         #expect(f.library.editSource(.meme(meme.id))?.edit != nil)
+    }
+
+    @Test func resettingCropAndTrimOnlyDiscardsTheMatchingInputs() {
+        let fields = EditFields()
+        let left = fields.binding("Left", showing: "0")
+        let end = fields.binding("End", showing: "0:06.000")
+        left.wrappedValue = "18"
+        end.wrappedValue = "4.875"
+        fields.clearMargins()
+        #expect(left.wrappedValue == "0" && end.wrappedValue == "4.875")
+        left.wrappedValue = "32"
+        end.wrappedValue = "bad"
+        #expect(!fields.finishTime("End", value: .constant(6000)))
+        fields.clearMargins()
+        #expect(fields.error != nil)
+        left.wrappedValue = "12"
+        fields.clearTime()
+        #expect(fields.error == nil && end.wrappedValue == "0:06.000" && left.wrappedValue == "12")
+    }
+
+    @Test func typingAnInvalidTimeDoesNotMoveTheTrimHandles() {
+        var range = TimeRange(startMs: 620, endMs: 3670)
+        var scrubs = [Int64]()
+        let bar = TrimBar(fields: EditFields(), durationMs: 4000, range: Binding(get: { range }, set: { range = $0 }),
+                          peaks: nil, onScrub: { scrubs.append($0) })
+        for ms: Int64 in [-1, 3670, 95_700] { bar.enter(start: true, ms: ms) }
+        for ms: Int64 in [0, 620, 4001] { bar.enter(start: false, ms: ms) }
+        #expect(range == TimeRange(startMs: 620, endMs: 3670) && scrubs.isEmpty)
+        bar.enter(start: true, ms: 500)
+        bar.enter(start: false, ms: 4000)
+        #expect(range == TimeRange(startMs: 500, endMs: 4000) && scrubs == [500, 4000])
     }
 
     @Test func timeFields() {

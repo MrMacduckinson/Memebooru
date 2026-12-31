@@ -63,6 +63,34 @@ import Testing
         #expect(try c.ids(compositeTag) == [meme.id])
     }
 
+    @Test func aCropCannotBringBackThePreviousLayout() throws {
+        let t = try TempCollection(), c = t.collection
+        let (meme, _) = try combined(t)
+        let edit = MediaEdit(crop: PixelRect(x: 2, y: 1, width: 20, height: 20))
+        let layout = CompositeLayout(.column)
+        try c.applyEdit(meme.id, edit, analyzer: analyzer)
+        #expect(throws: CollectionError.self) { try c.recombine(meme.id, layout: layout, analyzer: analyzer) }
+        try c.applyEdit(meme.id, nil, analyzer: analyzer)
+        let updated = try c.recombine(meme.id, layout: layout, analyzer: analyzer)
+        #expect(try c.memes.primaryAsset(of: meme.id) == updated)
+        let crop = try c.applyEdit(meme.id, edit, analyzer: analyzer)
+        #expect(crop.sourceSHA256 == updated.sha256)
+        #expect(try c.applyEdit(meme.id, nil, analyzer: analyzer).sha256 == updated.sha256)
+    }
+
+    @Test func damagedPartsNeverReplaceOrSplitTheWorkingPicture() throws {
+        let t = try TempCollection(), c = t.collection
+        let (meme, _) = try combined(t)
+        let original = try c.memes.primaryAsset(of: meme.id)
+        let part = try #require(try c.parts(of: meme.id).last)
+        let url = c.media.url(sha256: part.sha256, ext: part.ext)
+        try FakePictures.data("v").write(to: url)
+        #expect(throws: CollectionError.self) { try c.recombine(meme.id, layout: CompositeLayout(.row), analyzer: analyzer) }
+        #expect(throws: CollectionError.self) { try c.splitComposite(meme.id, analyzer: analyzer) }
+        #expect(try c.memes.primaryAsset(of: meme.id) == original)
+        #expect(try live(c).map(\.id) == [meme.id.rawValue])
+    }
+
     @Test func onlyALiveCombinedMemeCanBeSplit() throws {
         let t = try TempCollection(), c = t.collection
         let plain = Meme(kind: .image)

@@ -42,11 +42,28 @@ import MemebooruCore
         try await f.eventually("the new layout") { f.library.stagedItems.first { $0.id == c.id }?.info.height == 104 }
 
         let item = try #require(f.library.stagedItems.first { $0.id == c.id })
+        f.library.openStaged = item.id
         f.library.splitStaged(item)
+        #expect(f.library.busy != nil)
+        f.library.splitStaged(item)
+        try await f.eventually("the split pictures") { f.library.busy == nil }
+        #expect(f.library.errorMessage == nil)
         #expect(f.library.stagedItems.count == 2 && f.library.stagedItems.allSatisfy { $0.payload.composite == nil })
         #expect(f.library.openStaged.map { id in f.library.stagedItems.contains { $0.id == id } } == true)
         f.library.undoLast()
         #expect(f.library.stagedItems.map(\.id) == [c.id])
+    }
+
+    @Test func finishingASplitDoesNotReopenAClosedDraft() async throws {
+        let f = try AppFixture(); defer { f.tearDown() }
+        let a = try f.picture("a.png"), b = try f.picture("b.png")
+        let combined = try f.staging.combine([a.id, b.id])
+        f.library.reloadStaging()
+        f.library.openStaged = combined.id
+        f.library.splitStaged(combined)
+        f.library.openStaged = nil
+        try await f.eventually("split after leaving") { f.library.busy == nil }
+        #expect(f.library.openStaged == nil && f.library.stagedItems.count == 2)
     }
 
     @Test func savedPostsCanBeRelaidOut() async throws {

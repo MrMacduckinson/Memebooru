@@ -7,7 +7,6 @@ import MemebooruCore
 struct CompositeEditor: View {
     @Environment(Library.self) private var library
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.compactLayout) private var compact
     let target: CompositeTarget
 
     @State private var parts: [URL] = []
@@ -20,22 +19,30 @@ struct CompositeEditor: View {
     private var isNew: Bool { if case .new = target { true } else { false } }
 
     var body: some View {
-        let stack = compact ? AnyLayout(VStackLayout(spacing: Space.l)) : AnyLayout(HStackLayout(alignment: .top, spacing: Space.xl))
         VStack(alignment: .leading, spacing: Space.l) {
-            HStack(alignment: .firstTextBaseline) {
-                Text(isNew ? "Combine \(parts.count) pictures" : "Layout of \(parts.count) pictures").dfont(22).foregroundStyle(Theme.text)
-                Spacer()
-                if ready {
-                    let g = layout.geometry(for: ordered)
-                    Text("Result: \(g.width) × \(g.height)").zfont(12).foregroundStyle(Theme.muted).monospacedDigit()
-                }
+            let title = Text(isNew ? "Combine \(parts.count) pictures" : "Layout of \(parts.count) pictures").dfont(22).foregroundStyle(Theme.text)
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .firstTextBaseline) { title; Spacer(); dimensions }
+                VStack(alignment: .leading, spacing: Space.xs) { title; dimensions }
             }
             Rule()
             if ready {
-                stack {
-                    preview.frame(maxWidth: .infinity, maxHeight: .infinity)
-                    controls.frame(width: compact ? nil : 300)
+                #if os(macOS)
+                HStack(alignment: .top, spacing: Space.xl) {
+                    preview.frame(maxWidth: .infinity, minHeight: 320, maxHeight: .infinity)
+                    ScrollView { controls.padding(.trailing, Space.s) }
+                        .scrollBounceBehavior(.basedOnSize)
+                        .frame(width: 300)
                 }
+                #else
+                ScrollView {
+                    VStack(spacing: Space.l) {
+                        preview.containerRelativeFrame(.vertical) { height, _ in min(320, height) }
+                        controls
+                    }
+                }
+                .scrollBounceBehavior(.basedOnSize)
+                #endif
             } else {
                 MBSpinner(size: 22).frame(maxWidth: .infinity, maxHeight: .infinity)
             }
@@ -49,16 +56,36 @@ struct CompositeEditor: View {
                 .disabled(!ready || parts.count < 2)
             }
         }
+        #if os(macOS)
         .padding(Space.xl)
-        .frame(minWidth: compact ? nil : 900, minHeight: compact ? nil : 600)
+        .frame(minWidth: 900, minHeight: 600)
+        #else
+        .padding(Space.m)
+        #endif
         .background(Theme.background)
-        .task { load() }
+        .task { await load() }
     }
 
-    private func load() {
-        parts = library.compositeParts(target)
+    @ViewBuilder private var dimensions: some View {
+        if ready {
+            let g = layout.geometry(for: ordered)
+            Text("Result: \(g.width) × \(g.height)").zfont(12).foregroundStyle(Theme.muted).monospacedDigit()
+        }
+    }
+
+    private func load() async {
+        let files = library.compositeParts(target)
+        let staging = library.staging
         // Measured the way the combined picture will be made (EXIF rotation, SVG…).
-        sizes = library.staging?.partSizes(parts) ?? parts.map { _ in PixelSize(width: 1, height: 1) }
+        let measured = await MediaLoader.run { staging?.partSizes(files) ?? [] }
+        guard !Task.isCancelled else { return }
+        guard files.count >= 2, measured.count == files.count, measured.allSatisfy({ $0.width > 0 && $0.height > 0 }) else {
+            dismiss()
+            library.errorMessage = "The pictures are no longer available."
+            return
+        }
+        parts = files
+        sizes = measured
         order = Array(parts.indices)
         layout = library.currentLayout(target) ?? .suggested(for: sizes)
         ready = true
@@ -86,7 +113,6 @@ struct CompositeEditor: View {
             .animation(.easeOut(duration: 0.18), value: layout)
             .animation(.easeOut(duration: 0.18), value: order)
         }
-        .frame(minHeight: 320)
     }
 
     @ViewBuilder private func picture(_ url: URL) -> some View {
@@ -123,6 +149,7 @@ struct CompositeEditor: View {
                         .zfont(12).foregroundStyle(Theme.muted).monospacedDigit()
                 }
                 MBSlider(value: Binding(get: { current }, set: { layout.size = $0 >= range.upperBound ? nil : $0 }), range: range)
+                    .accessibilityLabel(sizeTitle)
                 Text(sizeHint).zfont(11).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
             }
 
@@ -133,6 +160,7 @@ struct CompositeEditor: View {
                     Text("\(layout.gap) px").zfont(12).foregroundStyle(Theme.muted).monospacedDigit()
                 }
                 MBSlider(value: $layout.gap, range: 0...48)
+                    .accessibilityLabel("Space between")
             }
 
             SectionLabel(text: "Order")
@@ -257,6 +285,7 @@ struct MBSlider: View {
             })
         }
         .frame(height: 18)
+        .padding(.horizontal, Space.s)
         .accessibilityElement()
         .accessibilityValue("\(value)")
         .accessibilityAdjustableAction { dir in

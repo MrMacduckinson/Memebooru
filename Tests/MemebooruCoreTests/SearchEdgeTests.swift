@@ -371,6 +371,16 @@ import Testing
         #expect(try c.ids("цепочка") == [s.parent.id, s.quoted.id])
     }
 
+    @Test func threadAndQuoteAliasesMatchTheirCanonicalQueries() throws {
+        let s = try seeded(), c = s.t.collection
+        for (name, alias, hit) in [("thread", "replies", s.parent.id), ("quoted", "quotes", s.quoted.id)] {
+            try c.tags.addAlias(alias, to: try #require(try c.tags.resolve(name)))
+            #expect(try c.ids(alias) == [hit])
+            #expect(try c.search.count(Query.parse(alias)) == 1)
+            #expect(try c.ids("-\(alias)") == [s.post.id])
+        }
+    }
+
     @Test func noChainTagNoFilter() throws {
         let t = try TempCollection()
         let m = Meme(kind: .tweet)

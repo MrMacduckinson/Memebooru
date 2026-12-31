@@ -160,7 +160,17 @@ public struct CompositeGeometry: Sendable, Equatable {
 /// What a combined meme keeps beside its pictures: how they're laid out.
 public struct CompositePayload: Codable, Sendable, Equatable {
     public var layout: CompositeLayout
-    public init(layout: CompositeLayout) { self.layout = layout }
+    var partCount: Int?
+    public init(layout: CompositeLayout, partCount: Int? = nil) {
+        self.layout = layout
+        self.partCount = partCount
+    }
+
+    func checkParts(_ order: [Int]) throws {
+        guard order.count >= 2, partCount == nil || order.count == partCount, order == Array(order.indices) else {
+            throw CollectionError("This combined picture is missing some of its parts.")
+        }
+    }
 }
 
 /// Draws the combined picture from its parts, on white.

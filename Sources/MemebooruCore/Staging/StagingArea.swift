@@ -26,6 +26,11 @@ public struct StagedItem: Sendable, Equatable, Codable {
     public var parentID: String? = nil
     /// Cropped / trimmed: the file is the edited one, the original rides along (extra `original_0`).
     public var edit: MediaEdit? = nil
+    var attachmentHashes: [String: String]?
+
+    func attachmentJSON() throws -> String? {
+        try attachmentHashes.map { String(decoding: try JSONEncoder().encode($0), as: UTF8.self) }
+    }
 
     /// Tags that will be applied on commit.
     public var effectiveTags: [String] { Array(Set(suggestedTags + userTags)).sorted() }
@@ -92,12 +97,23 @@ public final class StagingArea: @unchecked Sendable {
         let dest = dir.appendingPathComponent("file.\(ext)")
         // A symlink is copied as the file it points to: a link in `media/` would dangle once the original goes.
         let real = file.resolvingSymlinksInPath()
-        try fm.copyItem(at: real, to: dest)
-        for e in extras {
-            try fm.copyItem(at: e.url.resolvingSymlinksInPath(), to: dir.appendingPathComponent("\(e.role.rawValue)_\(e.order).\(MediaStore.normalizeExt(e.url.pathExtension))"))
-        }
         let attrs = try fm.attributesOfItem(atPath: real.path)
-        let bytes = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        guard attrs[.type] as? FileAttributeType == .typeRegular else {
+            throw CollectionError("The import source must be a regular file.")
+        }
+        try fm.copyItem(at: real, to: dest)
+        var hashes: [String: String] = [:]
+        for e in extras {
+            let extra = e.url.resolvingSymlinksInPath()
+            guard try fm.attributesOfItem(atPath: extra.path)[.type] as? FileAttributeType == .typeRegular else {
+                throw CollectionError("The attachment must be a regular file.")
+            }
+            let name = "\(e.role.rawValue)_\(e.order).\(MediaStore.normalizeExt(e.url.pathExtension))"
+            let copy = dir.appendingPathComponent(name)
+            try fm.copyItem(at: extra, to: copy)
+            hashes[name] = try MediaStore.sha256(of: copy)
+        }
+        let bytes = (try fm.attributesOfItem(atPath: dest.path)[.size] as? NSNumber)?.int64Value ?? 0
         let fileDate = date ?? [attrs[.creationDate] as? Date, attrs[.modificationDate] as? Date].compactMap { $0 }.min() ?? Date()
         let sha = try MediaStore.sha256(of: dest)
 
@@ -115,7 +131,11 @@ public final class StagingArea: @unchecked Sendable {
                               textExact: textExact, textVerbatim: verbatim, context: context, payload: payload,
                               suggestedTags: suggested, userTags: [], addedAt: Clock.nowMillis())
         item.parentID = parentID
-        try insert(item)
+        item.attachmentHashes = hashes
+        try db.sync {
+            try insert(item)
+            guard db.changes == 1 else { throw CollectionError("Could not save this draft.") }
+        }
         added = true
         return item
     }
@@ -163,14 +183,39 @@ public final class StagingArea: @unchecked Sendable {
 
     /// Extra files staged alongside the primary (`<role>_<n>.<ext>`).
     public func extras(_ item: StagedItem) -> [StagedExtra] {
+        (try? readExtras(item)) ?? []
+    }
+
+    private func readExtras(_ item: StagedItem) throws -> [StagedExtra] {
         let dir = directory.appendingPathComponent(item.id, isDirectory: true)
-        let names = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
+        let names = try FileManager.default.contentsOfDirectory(atPath: dir.path)
         return names.compactMap { name in
             let stem = (name as NSString).deletingPathExtension
             let parts = stem.split(separator: "_", maxSplits: 1)
             guard parts.count == 2, let role = Asset.Role(rawValue: String(parts[0])), let n = Int(parts[1]) else { return nil }
             return StagedExtra(role: role, order: n, url: dir.appendingPathComponent(name))
         }.sorted { ($0.role.rawValue, $0.order) < ($1.role.rawValue, $1.order) }
+    }
+
+    func checkedExtras(_ item: StagedItem, verifyContents: Bool = true) throws -> [StagedExtra] {
+        let files = try readExtras(item)
+        if let hashes = item.attachmentHashes, Set(files.map({ $0.url.lastPathComponent })) != Set(hashes.keys) {
+            throw CollectionError("The attachments in this draft have changed. Check the files before continuing.")
+        }
+        for file in files {
+            if let hash = item.attachmentHashes?[file.url.lastPathComponent] {
+                if verifyContents { try MediaStore.verify(file.url, sha256: hash) }
+            } else if try FileManager.default.attributesOfItem(atPath: file.url.path)[.type] as? FileAttributeType != .typeRegular {
+                throw CollectionError("The attachment must be a regular file.")
+            }
+        }
+        if item.edit != nil, !files.contains(where: { $0.role == .original }) {
+            throw CollectionError("The original file of this edited draft is missing.")
+        }
+        if let composite = item.payload.composite {
+            try composite.checkParts(files.filter { $0.role == .part }.map(\.order))
+        }
+        return files
     }
 
     @discardableResult
@@ -302,7 +347,7 @@ public final class StagingArea: @unchecked Sendable {
             for c in chain {
                 if case .tweet(let p) = c.payload, let existing = try collection.memes.memeForTweet(p.tweetID) {
                     committed.insert(existing)
-                    try db.run("DELETE FROM staged WHERE id = ?", [c.id])
+                    try deleteRow(c.id)
                 } else {
                     committed.insert(try commitOne(c.id, defaultKind: .meta, undoBatch: undoBatch).id)
                 }
@@ -327,12 +372,16 @@ public final class StagingArea: @unchecked Sendable {
         let meme = Meme(kind: item.kind, presentation: .native, textExact: item.textExact,
                         textVerbatim: item.textVerbatim, context: item.context, payload: item.payload)
         let tagNames = overrideTags ?? item.effectiveTags
+        // put checks the content of each attachment as it is stored.
+        let extraFiles = try checkedExtras(item, verifyContents: false)
+        let source = extraFiles.first { $0.role == .original }?.url
 
         // Uncommon format → popular one (the original kept alongside on request).
         var primary: Asset
         var original: Asset?
         var stored: StoredFile
         if item.willConvert, let target = item.popularTarget, let analyzer, analyzer.converter.canTranscode || target.group == .still {
+            try MediaStore.verify(src, sha256: item.sha256)
             let base = item.originalName.map { ($0 as NSString).deletingPathExtension } ?? "converted"
             let converted = try analyzer.converter.convertToTemporary(src, kind: item.kind, to: target, name: base)
             defer { try? FileManager.default.removeItem(at: converted.deletingLastPathComponent()) }
@@ -344,7 +393,7 @@ public final class StagingArea: @unchecked Sendable {
                             dhash: info.dhash, phash: info.phash, originalName: converted.lastPathComponent, codecs: info.codecs,
                             sourceSHA256: item.sha256, sourceExt: item.ext, sourceCodecs: item.info.codecs)
             if item.willKeepOriginal {
-                let orig = try collection.media.put(src, ext: item.ext)
+                let orig = try collection.media.put(src, ext: item.ext, expectedSHA256: item.sha256)
                 original = Asset(memeID: meme.id, role: .original, sha256: orig.sha256, ext: orig.ext, mime: item.mime,
                                  width: item.info.width, height: item.info.height, durationMs: item.info.durationMs,
                                  bytes: orig.bytes, dhash: item.info.dhash, phash: item.info.phash,
@@ -352,16 +401,15 @@ public final class StagingArea: @unchecked Sendable {
             }
         } else {
             // An edited item: its original rides along as an extra; the file says what it was made from.
-            let source = item.edit == nil ? nil : self.original(item)
-            let sourceSHA = try source.map { try MediaStore.sha256(of: $0) }
-            let sourceExt = source.map { MediaStore.normalizeExt($0.pathExtension) }.flatMap { $0 == item.ext ? nil : $0 }
-            stored = try collection.media.put(src, ext: item.ext)
+            let editedFrom = item.edit == nil ? nil : source
+            let sourceSHA = try editedFrom.map { try item.attachmentHashes?[$0.lastPathComponent] ?? MediaStore.sha256(of: $0) }
+            let sourceExt = editedFrom.map { MediaStore.normalizeExt($0.pathExtension) }.flatMap { $0 == item.ext ? nil : $0 }
+            stored = try collection.media.put(src, ext: item.ext, expectedSHA256: item.sha256)
             primary = Asset(memeID: meme.id, role: .primary, sha256: stored.sha256, ext: stored.ext, mime: item.mime,
                             width: item.info.width, height: item.info.height, durationMs: item.info.durationMs,
                             bytes: stored.bytes, dhash: item.info.dhash, phash: item.info.phash, originalName: item.originalName,
                             codecs: item.info.codecs, sourceSHA256: sourceSHA, sourceExt: sourceExt, edit: item.edit)
         }
-        let extraFiles = extras(item)
         try db.transaction {
             guard try get(id) == draft else { throw CollectionError("staged item changed during commit") }
             try collection.memes.insert(meme)
@@ -373,7 +421,7 @@ public final class StagingArea: @unchecked Sendable {
             try collection.memes.addAsset(primary)
             if let original { try collection.memes.addAsset(original) }
             for e in extraFiles {
-                let st = try collection.media.put(e.url)
+                let st = try collection.media.put(e.url, ext: nil, expectedSHA256: item.attachmentHashes?[e.url.lastPathComponent])
                 let mime = MediaType.detect(ext: st.ext)?.mime ?? "application/octet-stream"
                 var info = MediaInfo()
                 if let kind = MediaType.detect(ext: st.ext)?.kind { info = analyzer?.analyze(st.url, kind: kind) ?? MediaInfo() }
@@ -381,7 +429,7 @@ public final class StagingArea: @unchecked Sendable {
                                                     width: info.width, height: info.height, durationMs: info.durationMs,
                                                     bytes: st.bytes, dhash: info.dhash, phash: info.phash, order: e.order))
             }
-            try db.run("DELETE FROM staged WHERE id = ?", [id])
+            try deleteRow(id)
             if let undoBatch { try collection.undo.record(undoBatch, op: "create_meme", data: meme.id.rawValue) }
             // Background Wayback snapshot for tweets kept as tweets (non-blocking).
             if item.kind == .tweet, item.parentID == nil, case .tweet(let p) = meme.payload, p.waybackURL == nil, !p.url.isEmpty {
@@ -395,6 +443,12 @@ public final class StagingArea: @unchecked Sendable {
     private func removeFiles(_ id: String) {
         guard UUID(uuidString: id) != nil else { return }
         try? FileManager.default.removeItem(at: directory.appendingPathComponent(id, isDirectory: true))
+    }
+
+    // A skipped delete must roll back the commit or discard before its directory is removed.
+    private func deleteRow(_ id: String) throws {
+        try db.run("DELETE FROM staged WHERE id = ?", [id])
+        guard db.changes == 1 else { throw CollectionError("Could not remove this draft from Staging.") }
     }
 
     /// Keep folder changes reversible until SQLite has committed the whole operation.
@@ -433,7 +487,7 @@ public final class StagingArea: @unchecked Sendable {
     func discard(_ id: String, files: inout FileChanges) throws {
         guard try get(id) != nil else { return }
         for c in try chain(of: id) { try discard(c.id, files: &files) }
-        try db.run("DELETE FROM staged WHERE id = ?", [id])
+        try deleteRow(id)
         files.removed.append(id)
     }
 
@@ -448,7 +502,7 @@ public final class StagingArea: @unchecked Sendable {
         }
         let json = String(decoding: try JSONEncoder().encode(StagedItemDTO(item: item)), as: UTF8.self)
         try collection.undo.record(batch, op: "stage_removed", data: json)
-        try db.run("DELETE FROM staged WHERE id = ?", [id])
+        try deleteRow(id)
     }
 
     func restore(_ item: StagedItem, fromTrash batch: Int64, files: inout FileChanges) throws {
@@ -459,6 +513,7 @@ public final class StagingArea: @unchecked Sendable {
         }
         try files.move(src, to: dst)
         try insert(item)
+        guard db.changes == 1 else { throw CollectionError("Could not restore the discarded draft.") }
     }
 
     /// Remove trash folders older than `days` (called on launch).
@@ -479,13 +534,13 @@ public final class StagingArea: @unchecked Sendable {
         try db.run("""
             INSERT INTO staged(id, kind, source, original_name, sha256, ext, mime, bytes, width, height, duration_ms, dhash, phash,
                                text_exact, text_verbatim, context, payload, suggested_tags, user_tags, added_at, codecs, convert, keep_original,
-                               parent_id, edit)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                               parent_id, edit, attachment_hashes)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """, [i.id, i.kind.rawValue, i.source, i.originalName, i.sha256, i.ext, i.mime, i.bytes,
                   i.info.width, i.info.height, i.info.durationMs, i.info.dhash, i.info.phash,
                   i.textExact, i.textVerbatim, i.context, try i.payload.encodeJSON(),
                   Self.json(i.suggestedTags), Self.json(i.userTags), i.addedAt, i.info.codecs,
-                  i.convert.map { $0 ? 1 : 0 }, i.keepOriginal.map { $0 ? 1 : 0 }, i.parentID, i.edit?.json])
+                  i.convert.map { $0 ? 1 : 0 }, i.keepOriginal.map { $0 ? 1 : 0 }, i.parentID, i.edit?.json, try i.attachmentJSON()])
     }
 
     static func row(_ r: Row) throws -> StagedItem { try item(r) }
@@ -503,6 +558,9 @@ public final class StagingArea: @unchecked Sendable {
             addedAt: r.int64("added_at"), convert: r.optInt("convert").map { $0 != 0 }, keepOriginal: r.optInt("keep_original").map { $0 != 0 })
         item.parentID = r.optString("parent_id")
         item.edit = MediaEdit.decode(r.optString("edit"))
+        if let json = r.optString("attachment_hashes") {
+            item.attachmentHashes = try JSONDecoder().decode([String: String].self, from: Data(json.utf8))
+        }
         return item
     }
 

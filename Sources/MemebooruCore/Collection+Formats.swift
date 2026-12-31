@@ -17,44 +17,72 @@ extension Collection {
     /// kept original (`keepOriginal`), or is dropped from the meme. Synced like any asset change.
     @discardableResult
     public func convertMeme(_ id: MemeID, keepOriginal: Bool, analyzer: MediaAnalyzer) throws -> Asset {
-        guard let meme = try memes.get(id), let old = try memes.primaryAsset(of: id) else { throw CollectionError("no such meme") }
-        guard old.compatibility(kind: meme.kind) == .uncommon,
-              let target = FormatPolicy.popularTarget(kind: meme.kind, ext: old.ext, codecs: old.codecs) else {
-            throw CollectionError("already in a popular format")
+        guard let meme = try memes.get(id), meme.deletedAt == nil, let old = try memes.primaryAsset(of: id) else {
+            throw CollectionError("This post is no longer available.")
         }
-        let src = media.url(sha256: old.sha256, ext: old.ext)
-        let base = old.originalName.map { ($0 as NSString).deletingPathExtension } ?? "converted"
-        let converted = try analyzer.converter.convertToTemporary(src, kind: meme.kind, to: target, name: base)
+        guard old.compatibility(kind: meme.kind) == .uncommon else { throw CollectionError("already in a popular format") }
+        let original = try memes.asset(of: id, role: .original)
+        guard original == nil || original?.sha256 == old.sha256 else {
+            throw CollectionError("This post already has a different original.")
+        }
+        try MediaStore.verify(media.url(sha256: old.sha256, ext: old.ext), sha256: old.sha256)
+        let new = try convertedAsset(meme, from: old, analyzer: analyzer)
+        return try saveMedia(new, for: meme, replacing: old, original: original, keepOriginal: keepOriginal, analyzer: analyzer)
+    }
+
+    func convertedAsset(_ meme: Meme, from base: Asset, analyzer: MediaAnalyzer) throws -> Asset {
+        guard let target = FormatPolicy.popularTarget(kind: meme.kind, ext: base.ext, codecs: base.codecs) else {
+            throw CollectionError("No compatible format is available for this original.")
+        }
+        let src = media.url(sha256: base.sha256, ext: base.ext)
+        let converted = try analyzer.converter.convertToTemporary(src, kind: meme.kind, to: target,
+                                                                  name: base.originalName.map { ($0 as NSString).deletingPathExtension } ?? "converted")
         defer { try? FileManager.default.removeItem(at: converted.deletingLastPathComponent()) }
         let info = analyzer.analyze(converted, kind: meme.kind)
         let stored = try media.put(converted, ext: target.ext, move: true)
-        let primary = Asset(memeID: id, role: .primary, sha256: stored.sha256, ext: stored.ext,
-                            mime: MediaType.detect(ext: stored.ext)?.mime ?? old.mime,
-                            width: info.width, height: info.height, durationMs: info.durationMs, bytes: stored.bytes,
-                            dhash: info.dhash, phash: info.phash, originalName: converted.lastPathComponent, codecs: info.codecs,
-                            sourceSHA256: old.sha256, sourceExt: old.ext, sourceCodecs: old.codecs)
-        try db.transaction {
-            try memes.putAsset(primary)
-            if keepOriginal {
-                var o = old; o.role = .original; o.order = 0
+        return Asset(memeID: meme.id, role: .primary, sha256: stored.sha256, ext: stored.ext,
+                     mime: MediaType.detect(ext: stored.ext)?.mime ?? base.mime,
+                     width: info.width, height: info.height, durationMs: info.durationMs, bytes: stored.bytes,
+                     dhash: info.dhash, phash: info.phash, originalName: converted.lastPathComponent, codecs: info.codecs,
+                     sourceSHA256: base.sha256, sourceExt: base.ext, sourceCodecs: base.codecs)
+    }
+
+    // Editing and conversion run outside the transaction. Never overwrite a newer edit or a deletion.
+    func saveMedia(_ new: Asset, for meme: Meme, replacing primary: Asset, original: Asset?,
+                   keepOriginal: Bool, analyzer: MediaAnalyzer) throws -> Asset {
+        let id = meme.id
+        let saved = try db.transaction {
+            guard let current = try memes.get(id), current.deletedAt == nil, current.kind == meme.kind,
+                  try memes.primaryAsset(of: id) == primary, try memes.asset(of: id, role: .original) == original else {
+                throw CollectionError("This post changed during processing. Reopen the post and try again.")
+            }
+            if keepOriginal, original == nil {
+                var o = primary
+                o.role = .original
+                o.order = 0
                 try memes.putAsset(o)
             }
+            return try memes.putAsset(new)
         }
-        _ = try? analyzer.ensureThumbnail(for: stored.url, sha256: stored.sha256, kind: meme.kind, in: media)
-        return primary
+        _ = try? analyzer.ensureThumbnail(for: media.url(sha256: new.sha256, ext: new.ext), sha256: new.sha256, kind: meme.kind, in: media)
+        return saved
     }
 
     private func checkDestination(_ out: URL) throws {
         let dir = out.deletingLastPathComponent().resolvingSymlinksInPath()
-        guard !dir.pathComponents.starts(with: mediaURL.resolvingSymlinksInPath().pathComponents) else {
-            throw CollectionError("choose a destination outside the media store")
+        guard !dir.pathComponents.starts(with: url.resolvingSymlinksInPath().pathComponents),
+              !dir.pathComponents.starts(with: mediaURL.resolvingSymlinksInPath().pathComponents) else {
+            throw CollectionError("choose a destination outside the collection")
         }
     }
 
     public func exportFile(_ asset: Asset, to out: URL) throws {
         let source = media.url(sha256: asset.sha256, ext: asset.ext)
         try checkDestination(out)
-        try MediaStore.writeAtomically(to: out) { try FileManager.default.copyItem(at: source, to: $0) }
+        try MediaStore.writeAtomically(to: out) { temp in
+            try FileManager.default.copyItem(at: source, to: temp)
+            try MediaStore.verify(temp, sha256: asset.sha256)
+        }
     }
 
     /// Writes the meme to `dest` (a file, or a folder to name it in). Conversions are made for the export
@@ -63,7 +91,6 @@ extension Collection {
     public func export(_ id: MemeID, as choice: ExportChoice, to dest: URL, analyzer: MediaAnalyzer? = nil) throws -> URL {
         guard let meme = try memes.get(id) else { throw CollectionError("no such meme") }
         let (primary, original) = try formats(of: id)
-        func file(_ a: Asset) -> URL { media.url(sha256: a.sha256, ext: a.ext) }
         func target(ext: String, name: String?) -> URL {
             var isDir: ObjCBool = false
             guard FileManager.default.fileExists(atPath: dest.path, isDirectory: &isDir), isDir.boolValue else {
@@ -95,7 +122,9 @@ extension Collection {
             }
             guard let analyzer else { throw CollectionError("converting needs the media tools") }
             try checkDestination(out)
-            try analyzer.converter.convert(file(source), kind: meme.kind, to: format, dest: out)
+            let input = media.url(sha256: source.sha256, ext: source.ext)
+            try MediaStore.verify(input, sha256: source.sha256)
+            try analyzer.converter.convert(input, kind: meme.kind, to: format, dest: out)
             return out
         }
     }

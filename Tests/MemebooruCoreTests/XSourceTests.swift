@@ -252,17 +252,16 @@ final class Sleeps: @unchecked Sendable {
         let http = PagedX([["1", "2"], ["3", "4"], ["5", "6"]])
         http.rateLimitOn = [2]
         let sleeps = Sleeps()
-        let waited = Sleeps()
+        let waited = Locked(false)
         var x = importer(t.collection, http)
         let p = try await x.importFeed(.likes, sleep: sleeps.record, onProgress: { pr in
-            if pr.waitingUntil != nil { Task { try await waited.record(.zero) } }
+            if pr.waitingUntil != nil { waited.value = true }
         })
         #expect(p.staged == 6)
         let seconds = sleeps.list.map { Double($0.components.seconds) }
         #expect(seconds.contains { $0 >= 100 })                         // waited until x-rate-limit-reset
         #expect(seconds.filter { $0 >= 2 && $0 < 4 }.count >= 2)        // ~2 s (+ jitter) between pages
-        try await Task.sleep(for: .milliseconds(50))
-        #expect(!waited.list.isEmpty)                                    // progress said it was waiting
+        #expect(waited.value)                                           // progress said it was waiting
     }
 
     @Test func tooMany429sStopWithTheCheckpointKept() async throws {

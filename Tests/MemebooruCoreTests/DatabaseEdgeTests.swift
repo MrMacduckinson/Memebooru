@@ -73,6 +73,7 @@ private func tempFolder(_ tag: String) throws -> URL {
         #expect(p.tweetID == "77" && p.display == nil)
         #expect(try c.memes.relations(of: m.id).map(\.kind) == [.contains])
         let staged = try #require(try c.staging.get("s1"))
+        #expect(staged.attachmentHashes == nil)
         #expect(staged.parentID == nil && staged.convert == nil && staged.keepOriginal == nil && staged.info.codecs == nil)
         #expect(staged.userTags == ["cat"] && staged.suggestedTags == ["picture"])
         #expect(try c.staging.list().map(\.id) == ["s1"])
@@ -200,6 +201,15 @@ private func tempFolder(_ tag: String) throws -> URL {
         try? FileManager.default.removeItem(at: dir.deletingLastPathComponent())
     }
 
+    @Test func reopeningPreservesDeviceIdentityAndCustomName() throws {
+        let t = try TempCollection(), c = t.collection
+        #expect(!Collection.localHostName.isEmpty)
+        #expect(c.deviceName == Collection.localHostName)
+        try c.renameDevice("Test replica")
+        let reopened = try Collection.open(at: t.url)
+        #expect(reopened.deviceID == c.deviceID && reopened.deviceName == "Test replica")
+    }
+
     @Test func walModeAndReopen() throws {
         let t = try TempCollection()
         #expect(try t.collection.db.scalarString("PRAGMA journal_mode") == "wal")
@@ -217,6 +227,18 @@ private func tempFolder(_ tag: String) throws -> URL {
         #expect(try third.ids("w") == [m.id])
         #expect(try third.ids("from_second") == [m.id])
         #expect(try third.db.scalarString("PRAGMA journal_mode") == "wal")
+    }
+
+    @Test func independentDatabasesCanOpenConcurrently() async throws {
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for _ in 0..<16 {
+                group.addTask {
+                    let t = try TempCollection()
+                    #expect(try t.collection.db.scalarString("PRAGMA integrity_check") == "ok")
+                }
+            }
+            try await group.waitForAll()
+        }
     }
 
     @Test func manyTasksShareOneCollection() async throws {

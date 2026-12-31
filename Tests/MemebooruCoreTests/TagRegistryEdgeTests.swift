@@ -26,6 +26,36 @@ import Testing
 }
 
 @Suite struct TagRegistryEdgeTests {
+    @Test func embeddedNullCannotAddressAnotherTagOrAlias() throws {
+        let t = try TempCollection(), tags = t.collection.tags
+        let original = try tags.create("cat", kind: .normal)
+        try tags.addAlias("kot", to: original)
+        #expect(try tags.get(name: "cat\0fish") == nil)
+        #expect(throws: TagError.self) { try tags.removeAlias("kot\0ik") }
+        #expect(throws: TagError.self) { try tags.rename(original, to: "other\0name") }
+        #expect(try tags.resolve("kot") == original)
+    }
+
+    @Test func staleEditsCannotWriteThroughAnOldName() throws {
+        let t = try TempCollection(), c = t.collection
+        let old = try c.tags.create("old", kind: .normal)
+        let other = try c.tags.create("other", kind: .normal)
+        let m = Meme(kind: .image)
+        try c.memes.insert(m, tags: [old.name])
+        let renamed = try c.tags.rename(old, to: "new")
+        let replacement = try c.tags.create("old", kind: .normal)
+        let ops = try c.oplog.count()
+        #expect(throws: TagError.self) { try c.tags.merge(old, into: other) }
+        #expect(throws: TagError.self) { try c.tags.merge(other, into: old) }
+        #expect(throws: TagError.self) { try c.tags.addAlias("alias", to: old) }
+        #expect(throws: TagError.self) { try c.tags.setKind(old, .meta) }
+        #expect(throws: TagError.self) { try c.tags.delete(old) }
+        #expect(try c.oplog.count() == ops)
+        #expect(try c.tags.resolve("old") == replacement)
+        #expect(try c.memes.tags(of: m.id) == [renamed])
+        #expect(try c.tags.aliases(of: other).isEmpty)
+    }
+
     @Test func createIsCaseAndSpaceInsensitiveUnique() throws {
         let t = try TempCollection()
         let tags = t.collection.tags
@@ -109,6 +139,25 @@ import Testing
         #expect(try c.tags.usage(of: y) == 2)
         #expect(try c.memes.tags(of: m2.id).map(\.name) == ["stalin"])          // no duplicate row
         #expect(Set(try c.ids("soso")) == [m1.id, m2.id])
+    }
+
+    @Test func failedMergeLinkWriteRollsBackAliasesClocksAndMembership() throws {
+        let t = try TempCollection(), c = t.collection
+        let a = try c.tags.create("a", kind: .normal), b = try c.tags.create("b", kind: .normal)
+        let m = Meme(kind: .image)
+        try c.memes.insert(m, tags: [a.name, b.name])
+        try c.tags.addAlias("alt", to: a)
+        let before = try c.oplog.count()
+        let clock = try c.oplog.fieldClock("meme_tag", m.id.rawValue, a.name)
+        try c.db.exec("""
+            CREATE TEMP TRIGGER reject_link BEFORE INSERT ON oplog
+            WHEN NEW.entity = 'meme_tag' BEGIN SELECT RAISE(ABORT, 'reject link'); END
+            """)
+        #expect(throws: DatabaseError.self) { try c.tags.merge(a, into: b) }
+        #expect(try c.oplog.count() == before)
+        #expect(try c.oplog.fieldClock("meme_tag", m.id.rawValue, a.name) == clock)
+        #expect(try c.memes.tags(of: m.id) == [a, b])
+        #expect(try c.tags.resolve("alt") == a)
     }
 
     @Test func mergeIntoItselfDoesNothing() throws {

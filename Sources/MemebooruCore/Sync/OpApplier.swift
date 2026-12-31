@@ -125,9 +125,11 @@ public final class OpApplier: @unchecked Sendable {
             let normalized = try TagName.normalize(new)
             if normalized != name { try collection.tags.renameSilently(t, to: normalized) }
         case "merge":
-            guard let source = try collection.tags.get(name: name), let targetName = op.value else { return }
-            let target = try collection.tags.resolve(targetName) ?? (try collection.tags.createSilently(targetName, kind: source.kind))
-            try collection.tags.mergeSilently(source, into: target)
+            guard let source = try collection.tags.get(name: name), let rawTarget = op.value else { return }
+            // A later rename may have arrived before this merge.
+            let targetName = try collection.tags.replayName(rawTarget)
+            let target = try collection.tags.get(name: targetName) ?? collection.tags.createSilently(targetName, kind: source.kind)
+            try collection.tags.mergeSilently(source, into: target, replaying: op.hlc)
         case "deleted":
             try db.run("DELETE FROM tag WHERE name = ?", [name])
         default: break
@@ -179,14 +181,5 @@ extension TagRegistry {
         try dbRun("INSERT OR IGNORE INTO tag(name, kind, created_at) VALUES (?, ?, ?)", [name, kind.rawValue, now])
         guard let t = try get(name: name) else { throw TagError("cannot create \(name)") }
         return t
-    }
-
-    func mergeSilently(_ source: Tag, into target: Tag) throws {
-        guard source.id != target.id else { return }
-        try dbRun("INSERT OR IGNORE INTO meme_tag(meme_id, tag_id) SELECT meme_id, ? FROM meme_tag WHERE tag_id = ?", [target.id, source.id])
-        try dbRun("DELETE FROM meme_tag WHERE tag_id = ?", [source.id])
-        try dbRun("UPDATE tag_alias SET tag_id = ? WHERE tag_id = ?", [target.id, source.id])
-        try dbRun("DELETE FROM tag WHERE id = ?", [source.id])
-        try dbRun("INSERT OR IGNORE INTO tag_alias(name, tag_id) VALUES (?, ?)", [source.name, target.id])
     }
 }

@@ -10,6 +10,7 @@ public enum TagName {
         var s = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         s = s.split(whereSeparator: { $0.isWhitespace }).joined(separator: "_")
         guard !s.isEmpty else { throw TagError("empty tag") }
+        guard !s.utf8.contains(0) else { throw TagError("tag cannot contain a null character") }
         guard !s.hasPrefix("-") else { throw TagError("tag cannot start with '-': \(raw)") }
         guard !s.contains("\""), !s.contains("*") else { throw TagError("tag cannot contain '\"' or '*': \(raw)") }
         return s

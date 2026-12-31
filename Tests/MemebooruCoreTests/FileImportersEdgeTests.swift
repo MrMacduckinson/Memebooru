@@ -1,6 +1,11 @@
 import Foundation
 import Testing
 @testable import MemebooruCore
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 private func write(_ text: String, to url: URL) throws {
     try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -38,6 +43,52 @@ private func write(_ text: String, to url: URL) throws {
         #expect(Set(r.skipped.map { $0.0.lastPathComponent }) == ["notes.pdf", "noext", "archive.tar.gz", "Thumbs.db"])
         #expect(r.skipped.allSatisfy { $0.1 == "unsupported" })
     }
+
+    @Test func folderImportDoesNotUnpackCollectionsOrTheirPreviews() throws {
+        let t = try TempCollection(), s = t.collection.staging
+        let root = try tree(t, [
+            "photos/keep.jpg": "wanted",
+            "albums/Other.MemeBooru/media/ab/foreign.png": "other post",
+            "albums/Other.MemeBooru/thumbs/preview.jpg": "thumb",
+            "albums/Other.MemeBooru/staging/x/file.txt": "draft",
+            "renamed/collection.db": "marker",
+            "renamed/media/aa/renamed.gif": "renamed collection"
+        ])
+        let importer = FolderImporter(staging: s)
+        var seen = [String]()
+        let r = try importer.importFiles([root]) { seen.append($0.lastPathComponent) }
+        #expect(seen == ["keep.jpg"])
+        #expect(r.staged.compactMap(\.originalName) == ["keep.jpg"])
+        #expect(Set(r.skipped.map { $0.0.lastPathComponent }) == ["Other.MemeBooru", "renamed"])
+        let explicit = root.appendingPathComponent("albums/Other.MemeBooru/media/ab/foreign.png")
+        #expect(try importer.importFiles([explicit]).staged.map(\.originalName) == ["foreign.png"])
+    }
+
+    @Test func selectingTheActiveCollectionOrALinkCannotImportItIntoItself() throws {
+        let t = try TempCollection(), s = t.collection.staging
+        let original = try s.add(text: "original draft", source: "test")
+        let link = t.url.appendingPathComponent("alias")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: t.url)
+        let r = try FolderImporter(staging: s).importFiles([t.url, link])
+        #expect(r.skipped.count == 2 && r.staged.isEmpty)
+        #expect(try s.list() == [original])
+    }
+
+    #if canImport(Darwin) || canImport(Glibc)
+    @Test func namedPipesAndLinksToThemAreNeverRead() throws {
+        let t = try TempCollection(), s = t.collection.staging
+        let root = try tree(t, ["keep.txt": "text"])
+        let pipe = root.appendingPathComponent("pipe.jpg")
+        let link = root.appendingPathComponent("alias.jpg")
+        try #require(mkfifo(pipe.path, 0o600) == 0)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: pipe)
+        var seen = [String]()
+        let r = try FolderImporter(staging: s).importFiles([root, pipe, link]) { seen.append($0.lastPathComponent) }
+        #expect(seen == ["keep.txt"])
+        #expect(r.staged.compactMap(\.originalName) == ["keep.txt"])
+        #expect(r.skipped.map { $0.0.lastPathComponent } == ["pipe.jpg", "alias.jpg"])
+    }
+    #endif
 
     /// Old phone and Flash-era clips come in like any other video, to be converted to MP4 on commit.
     @Test func flvAnd3gpAreVideos() throws {
@@ -107,7 +158,7 @@ private func write(_ text: String, to url: URL) throws {
         let r = try FolderImporter(staging: area).importFiles([root, root.appendingPathComponent("link.jpg")])
         // The walk terminates; a link passed directly is imported by what it points to.
         let names = r.staged.compactMap(\.originalName)
-        #expect(names.contains("own.jpg") && names.contains("link.jpg"))
+        #expect(names == ["own.jpg", "link.jpg"])
         for item in r.staged {
             let staged = area.fileURL(item)
             #expect((try? fm.destinationOfSymbolicLink(atPath: staged.path)) == nil, "\(item.originalName ?? "") staged as a link")
@@ -225,6 +276,53 @@ private func write(_ text: String, to url: URL) throws {
         #expect(r.staged[0].suggestedTags.contains("2019"))
         #expect(r.staged[1].suggestedTags.contains("2015"))
         #expect(r.staged[2].context?.contains("not a date") == true)
+    }
+
+    @Test func invalidUnixTimesFallBackToTheMessageDate() throws {
+        let t = try TempCollection()
+        let bad = ["NaN", "inf", "-Infinity", "1e300", "yesterday"]
+        var messages = bad.enumerated().map { msg($0.offset, ["date_unixtime": $0.element, "text": long]) }
+        messages.append(msg(6, ["date_unixtime": 1435752000, "text": long]))
+        let dir = try export(t, messages: messages, files: [:])
+        let r = try TelegramExportImporter(staging: t.collection.staging).importExport(at: dir)
+        #expect(r.staged.count == messages.count)
+        #expect(r.staged.prefix(bad.count).allSatisfy { $0.suggestedTags.contains("2021") })
+        #expect(r.staged.last?.suggestedTags.contains("2015") == true)
+    }
+
+    @Test func onlyFilesInsideTheChosenExportAreStaged() throws {
+        let t = try TempCollection()
+        let dir = try export(t, messages: [
+            msg(1, ["photo": "../sibling/photo.jpg"]),
+            msg(2, ["file": "link.jpg"]),
+            msg(3, ["photo": "linked-folder/photo.jpg"]),
+            msg(4, ["file": "inside.jpg"]),
+            msg(5, ["file": "/inside.jpg"]),
+            msg(6, ["photo": "photos/valid.jpg"])
+        ], files: ["photos/valid.jpg": "valid", "inside.jpg": "local"])
+        let sibling = t.url.appendingPathComponent("sibling", isDirectory: true)
+        let outside = sibling.appendingPathComponent("photo.jpg")
+        try write("not in the export", to: outside)
+        let fm = FileManager.default
+        try fm.createSymbolicLink(at: dir.appendingPathComponent("link.jpg"), withDestinationURL: outside)
+        try fm.createSymbolicLink(at: dir.appendingPathComponent("linked-folder"), withDestinationURL: sibling)
+        let r = try TelegramExportImporter(staging: t.collection.staging).importExport(at: dir)
+        #expect(r.staged.compactMap(\.originalName) == ["inside.jpg", "valid.jpg"])
+        #expect(r.skipped.count == 4)
+        #expect(try t.collection.staging.count() == 2 && t.collection.memes.count() == 0)
+    }
+
+    @Test func linkedExportIndexCannotReadAnotherFolder() throws {
+        let t = try TempCollection()
+        let other = try export(t, messages: [msg(1, ["text": long])], files: [:])
+        let chosen = t.url.appendingPathComponent("chosen", isDirectory: true)
+        let fm = FileManager.default
+        try fm.createDirectory(at: chosen, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(at: chosen.appendingPathComponent("result.json"),
+                                  withDestinationURL: other.appendingPathComponent("result.json"))
+        let importer = TelegramExportImporter(staging: t.collection.staging)
+        #expect(throws: CollectionError.self) { try importer.importExport(at: chosen) }
+        #expect(try t.collection.staging.count() == 0)
     }
 
     @Test func aChatWithoutANameAndMessagesWithoutSenders() throws {

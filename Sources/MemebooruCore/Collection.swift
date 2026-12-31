@@ -245,6 +245,13 @@ public final class Collection: @unchecked Sendable {
     }
     public func clearXCursor(_ feed: String) throws { try db.run("DELETE FROM x_cursor WHERE feed = ?", [feed]) }
 
+    // ProcessInfo.hostName can wait for network resolution while the app opens a collection.
+    public static var localHostName: String {
+        var buffer = [CChar](repeating: 0, count: 256)
+        guard gethostname(&buffer, buffer.count) == 0, buffer[0] != 0 else { return "Device" }
+        return buffer.withUnsafeBytes { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+    }
+
     private static func loadOrCreateDevice(in url: URL) throws -> DeviceInfo {
         let file = url.appendingPathComponent("device.json")
         let machine = machineID
@@ -254,7 +261,7 @@ public final class Collection: @unchecked Sendable {
             try JSONEncoder().encode(d).write(to: file, options: .atomic)
             return d
         }
-        let d = DeviceInfo(id: UUID().uuidString.lowercased(), name: ProcessInfo.processInfo.hostName, machine: machine)
+        let d = DeviceInfo(id: UUID().uuidString.lowercased(), name: localHostName, machine: machine)
         try JSONEncoder().encode(d).write(to: file, options: .atomic)
         return d
     }

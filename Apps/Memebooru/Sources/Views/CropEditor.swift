@@ -8,7 +8,24 @@ import MemebooruCore
 struct EditSheet: View {
     @Environment(Library.self) private var library
     let target: EditTarget
+    static let desktopWidth: CGFloat = 980
     var body: some View {
+        #if os(iOS)
+        GeometryReader { geo in
+            ScrollView {
+                editor.environment(\.archiveLayout, ArchiveLayout(width: geo.size.width))
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            .background(Theme.background)
+        }
+        #else
+        // The Mac sheet has its own width, even when opened from a narrow gallery window.
+        editor.environment(\.archiveLayout, ArchiveLayout(width: Self.desktopWidth))
+            .fixedSize(horizontal: false, vertical: true)
+        #endif
+    }
+
+    @ViewBuilder private var editor: some View {
         if let s = library.editSource(target) {
             if s.kind == .audio { TrimEditor(target: target, source: s) } else { CropEditor(target: target, source: s) }
         } else {
@@ -18,6 +35,7 @@ struct EditSheet: View {
 }
 
 struct CropEditor: View {
+    @State private var fields = EditFields()
     @Environment(Library.self) private var library
     @Environment(\.dismiss) private var dismiss
     @Environment(\.compactLayout) private var compact
@@ -35,9 +53,9 @@ struct CropEditor: View {
     private var fit: CGFloat { min(area.width / CGFloat(size.width), area.height / CGFloat(size.height)) * 0.94 }
     @State private var drag: DragState?
     @State private var note = ""
-    @State private var detecting = false
+    @State private var detection: UUID?
     // Videos: which moment is shown, and the stretch kept.
-    @State private var fraction = 0.1
+    @State private var scrub: Int64?
     @State private var duration: Int64 = 0
     @State private var trim = TimeRange(startMs: 0, endMs: 0)
     @State private var peaks: [Float]?
@@ -72,44 +90,73 @@ struct CropEditor: View {
                         if peaks == nil { Text(loadingSound ? "Reading the sound…" : "No sound").zfont(11).foregroundStyle(Theme.muted) }
                         Spacer()
                         if peaks != nil {
-                            LinkText(text: "Find quiet ends", size: 12) { Task { await findQuietEnds() } }
+                            LinkText(text: "Find quiet ends", size: 12) {
+                                fields.clearTime()
+                                Task { await findQuietEnds() }
+                            }
                         }
                     }
-                    TrimBar(durationMs: duration, range: $trim, peaks: peaks) { ms in
-                        let f = Double(ms) / Double(max(1, duration))
-                        if abs(f - fraction) > 0.002 { fraction = f; Task { await loadFrame() } }
-                    }
+                    bar
+                        .disabled(image == nil)
                 }
             }
+            let status = Text(fields.error ?? note).zfont(12).foregroundStyle(fields.error == nil ? Theme.muted : Theme.danger)
+            if compact && (fields.error != nil || !note.isEmpty) { status }
             HStack {
-                Text(note).zfont(12).foregroundStyle(Theme.muted)
+                if !compact { status }
                 Spacer()
                 GlassButton(title: "Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                GlassButton(title: "Apply", symbol: "checkmark", prominent: true) { library.applyEdit(target, currentEdit) }
+                GlassButton(title: "Apply", symbol: "checkmark", prominent: true) {
+                    guard fields.finishMargin("Left", value: marginBinding(\.left)),
+                          fields.finishMargin("Right", value: marginBinding(\.right)),
+                          fields.finishMargin("Top", value: marginBinding(\.top)),
+                          fields.finishMargin("Bottom", value: marginBinding(\.bottom)), bar.finishTyping() else { return }
+                    library.applyEdit(target, currentEdit)
+                }
                     .keyboardShortcut(.defaultAction)
                     .disabled(image == nil)
             }
         }
-        .padding(Space.xl)
-        .frame(minWidth: compact ? nil : 980, minHeight: compact ? nil : 680)
+        .padding(compact ? Space.m : Space.xl)
+        #if os(macOS)
+        .frame(minWidth: EditSheet.desktopWidth, minHeight: 680)
+        #endif
         .background(Theme.background)
         .task { await start() }
+        .task(id: scrub) {
+            guard let scrub, duration > 0 else { return }
+            // Avoid queuing a full-resolution decode for every mouse movement.
+            do { try await Task.sleep(for: .milliseconds(45)) } catch { return }
+            await loadFrame(at: Double(min(scrub, duration - 1)) / Double(duration))
+        }
+    }
+
+    private var bar: TrimBar {
+        TrimBar(fields: fields, durationMs: duration, range: $trim, peaks: peaks) { ms in scrub = ms }
     }
 
     private var currentEdit: MediaEdit? {
         let c = rect == full ? nil : rect
-        let t = isVideo && duration > 0 && (trim.startMs > 0 || trim.endMs < duration) ? trim : nil
+        let t = isVideo ? Self.trimToKeep(trim, duration: duration, previous: source.edit?.trim) : nil
         let e = MediaEdit(crop: c, trim: t)
         return e.isEmpty ? nil : e
     }
 
+    static func trimToKeep(_ trim: TimeRange, duration: Int64, previous: TimeRange?) -> TimeRange? {
+        // A failed duration probe must not silently undo an earlier trim when only cropping.
+        guard duration > 0 else { return previous }
+        return trim.startMs > 0 || trim.endMs < duration ? trim : nil
+    }
+
     private func start() async {
-        if isVideo, let d = await library.durationMs(source) {
+        if isVideo, let d = await library.durationMs(source), d > 0, !Task.isCancelled {
             duration = d
             trim = source.edit?.trim ?? TimeRange(startMs: 0, endMs: d)
             Task { await loadSound() }
         }
-        await loadFrame()
+        guard !Task.isCancelled else { return }
+        await loadFrame(at: 0.1)
+        guard !Task.isCancelled, image != nil else { return }
         if let c = source.edit?.crop {
             rect = c.clamped(width: size.width, height: size.height)
             note = "Cropped earlier; change it, or choose No crop."
@@ -129,7 +176,10 @@ struct CropEditor: View {
     }
 
     private func findQuietEnds() async {
-        if let r = await library.detectSilence(source) {
+        let before = trim
+        let result = await library.detectSilence(source)
+        guard !Task.isCancelled, trim == before else { return }
+        if let r = result {
             trim = r
             note = "Cut \(TimeField.format(r.startMs)) of quiet at the start and \(TimeField.format(duration - r.endMs)) at the end."
         } else {
@@ -137,17 +187,23 @@ struct CropEditor: View {
         }
     }
 
-    private func loadFrame() async {
-        guard let f = await library.editFrame(source, at: fraction) else { note = "Couldn't read this file."; return }
+    private func loadFrame(at fraction: Double) async {
+        let frame = await library.editFrame(source, at: fraction)
+        guard !Task.isCancelled else { return }
+        guard let f = frame else { note = "Couldn't read this file."; return }
         let first = image == nil
         image = f.image; size = f.size
         if first { rect = full }
     }
 
     private func detect() async {
-        detecting = true
-        defer { detecting = false }
-        if let r = await library.detectBorders(source) {
+        let request = UUID()
+        detection = request
+        let result = await library.detectBorders(source)
+        guard !Task.isCancelled, detection == request else { return }
+        detection = nil
+        if let result {
+            let r = result.clamped(width: size.width, height: size.height)
             rect = r
             note = "Cut plain borders: \(r.x) left, \(r.y) top, \(size.width - r.x - r.width) right, \(size.height - r.y - r.height) bottom."
         } else {
@@ -157,6 +213,15 @@ struct CropEditor: View {
     }
 
     // MARK: Stage
+
+    /// Once the picture is panned outside the canvas there are no grid lines to draw.
+    nonisolated static func gridLines(origin: CGFloat, extent: CGFloat, scale: CGFloat, pixels: Int) -> ClosedRange<Int>? {
+        guard scale >= 8, extent > 0, pixels > 0, origin < extent, origin + scale * CGFloat(pixels) > 0,
+              let first = Int(exactly: max(0, (-origin / scale).rounded(.down))),
+              let last = Int(exactly: min(CGFloat(pixels), ((extent - origin) / scale).rounded(.up))),
+              first <= last, last - first < 600 else { return nil }
+        return first...last
+    }
 
     private var stage: some View {
         GeometryReader { geo in
@@ -181,17 +246,22 @@ struct CropEditor: View {
                     outside.addRect(r)
                     ctx.fill(outside, with: .color(.black.opacity(0.55)), style: FillStyle(eoFill: true))
                     // Pixel grid, once a pixel is big enough to see.
-                    if s >= 8 {
+                    if let xs = Self.gridLines(origin: ox, extent: area.width, scale: s, pixels: size.width),
+                       let ys = Self.gridLines(origin: oy, extent: area.height, scale: s, pixels: size.height) {
                         var grid = Path()
-                        let x0 = max(0, Int(((0 - ox) / s).rounded(.down))), x1 = min(size.width, Int(((area.width - ox) / s).rounded(.up)))
-                        let y0 = max(0, Int(((0 - oy) / s).rounded(.down))), y1 = min(size.height, Int(((area.height - oy) / s).rounded(.up)))
-                        if x1 - x0 < 600 && y1 - y0 < 600 {
-                            for i in x0...x1 { let x = ox + CGFloat(i) * s; grid.move(to: CGPoint(x: x, y: max(0, oy + CGFloat(y0) * s))); grid.addLine(to: CGPoint(x: x, y: min(area.height, oy + CGFloat(y1) * s))) }
-                            for j in y0...y1 { let y = oy + CGFloat(j) * s; grid.move(to: CGPoint(x: max(0, ox + CGFloat(x0) * s), y: y)); grid.addLine(to: CGPoint(x: min(area.width, ox + CGFloat(x1) * s), y: y)) }
-                            // Dark and light together, so the lines show on any colour.
-                            ctx.stroke(grid, with: .color(.black.opacity(0.45)), lineWidth: 1)
-                            ctx.stroke(grid, with: .color(.white.opacity(0.45)), lineWidth: 0.5)
+                        let visible = CGRect(x: ox, y: oy, width: CGFloat(size.width) * s, height: CGFloat(size.height) * s)
+                            .intersection(CGRect(origin: .zero, size: area))
+                        for i in xs {
+                            let x = ox + CGFloat(i) * s
+                            grid.move(to: CGPoint(x: x, y: visible.minY)); grid.addLine(to: CGPoint(x: x, y: visible.maxY))
                         }
+                        for j in ys {
+                            let y = oy + CGFloat(j) * s
+                            grid.move(to: CGPoint(x: visible.minX, y: y)); grid.addLine(to: CGPoint(x: visible.maxX, y: y))
+                        }
+                        // Dark and light together, so the lines show on any colour.
+                        ctx.stroke(grid, with: .color(.black.opacity(0.45)), lineWidth: 1)
+                        ctx.stroke(grid, with: .color(.white.opacity(0.45)), lineWidth: 0.5)
                     }
                     // The frame, its thirds, its handles.
                     ctx.stroke(Path(r), with: .color(.white), lineWidth: 1.5)
@@ -210,7 +280,7 @@ struct CropEditor: View {
                 // As large as the view, not as the zoomed picture (which can be tens of thousands of points).
                 .frame(width: geo.size.width, height: geo.size.height)
                 .allowsHitTesting(false)
-                if detecting { MBSpinner(size: 22, color: .white).frame(maxWidth: .infinity, maxHeight: .infinity) }
+                if detection != nil { MBSpinner(size: 22, color: .white).frame(maxWidth: .infinity, maxHeight: .infinity) }
             }
             .clipped()
             .contentShape(Rectangle())
@@ -239,6 +309,7 @@ struct CropEditor: View {
     }
 
     private func onDrag(_ v: DragGesture.Value, r: CGRect, s: CGFloat) {
+        guard image != nil, s.isFinite, s > 0 else { return }
         if drag == nil {
             // What was grabbed: an edge / corner (within 10 pt), the inside, or the picture around it.
             let p = v.startLocation, near: CGFloat = 10
@@ -249,6 +320,10 @@ struct CropEditor: View {
             if (l || rt) && inY || (t || b) && inX { mode = .edge(left: l && inY, top: t && inX, right: rt && inY, bottom: b && inX) }
             else if r.contains(p) { mode = .move }
             else { mode = .pan }
+            switch mode {
+            case .pan: break
+            case .move, .edge: fields.clearMargins(); note = ""
+            }
             drag = DragState(mode: mode, startRect: rect, startPan: pan)
         }
         guard let d = drag else { return }
@@ -258,9 +333,11 @@ struct CropEditor: View {
         case .pan:
             pan = CGSize(width: d.startPan.width + v.translation.width, height: d.startPan.height + v.translation.height)
         case .move:
+            detection = nil
             rect = PixelRect(x: min(max(0, o.x + dx), size.width - o.width), y: min(max(0, o.y + dy), size.height - o.height),
                              width: o.width, height: o.height)
         case .edge(let left, let top, let right, let bottom):
+            detection = nil
             var x0 = o.x, y0 = o.y, x1 = o.x + o.width, y1 = o.y + o.height
             if left { x0 = min(max(0, o.x + dx), x1 - 1) }
             if right { x1 = max(min(size.width, x1 + dx), x0 + 1) }
@@ -285,13 +362,17 @@ struct CropEditor: View {
     }
 
     private var zoomBar: some View {
-        HStack(spacing: Space.m) {
+        let stack = compact ? AnyLayout(FlowLayout(spacing: Space.s, lineSpacing: Space.s))
+                            : AnyLayout(HStackLayout(spacing: Space.m))
+        return stack {
             GlassIconButton(symbol: "minus.magnifyingglass") { setZoom(zoom / 2) }.help("Zoom out")
             GlassIconButton(symbol: "plus.magnifyingglass") { setZoom(zoom * 2) }.help("Zoom in (pinch works too; double-click toggles)")
             GlassButton(title: "Fit") { zoom = 1; pan = .zero }
             Text(zoom <= 1.001 ? "Whole picture" : String(format: "%.0f×", zoom)).zfont(11).foregroundStyle(Theme.muted).monospacedDigit()
-            Spacer()
-            Text("Look closely at").zfont(11).foregroundStyle(Theme.muted)
+            if !compact {
+                Spacer()
+                Text("Look closely at").zfont(11).foregroundStyle(Theme.muted)
+            }
             GlassButton(title: "Top left") { focus(onX: rect.x, y: rect.y) }
             GlassButton(title: "Bottom right") { focus(onX: rect.x + rect.width, y: rect.y + rect.height) }
         }
@@ -302,21 +383,23 @@ struct CropEditor: View {
     private var controls: some View {
         VStack(alignment: .leading, spacing: Space.l) {
             SectionLabel(text: "Cut off, in pixels")
-            Grid(alignment: .leading, horizontalSpacing: Space.m, verticalSpacing: Space.s) {
-                GridRow {
-                    MarginField(title: "Left", value: marginBinding(\.left))
-                    MarginField(title: "Right", value: marginBinding(\.right))
-                }
-                GridRow {
-                    MarginField(title: "Top", value: marginBinding(\.top))
-                    MarginField(title: "Bottom", value: marginBinding(\.bottom))
-                }
+            FlowLayout(spacing: Space.m, lineSpacing: Space.s) {
+                MarginField(fields: fields, title: "Left", value: marginBinding(\.left))
+                MarginField(fields: fields, title: "Right", value: marginBinding(\.right))
+                MarginField(fields: fields, title: "Top", value: marginBinding(\.top))
+                MarginField(fields: fields, title: "Bottom", value: marginBinding(\.bottom))
             }
             Text("Drag the frame's edges or corners, or the frame itself; drag outside it to move the picture. Pinch or the magnifiers zoom; close up, every pixel shows.")
                 .zfont(11).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
             VStack(alignment: .leading, spacing: Space.s) {
-                GlassButton(title: "Find plain borders", symbol: "wand.and.rays") { Task { await detect() } }.disabled(detecting)
-                GlassButton(title: "No crop", symbol: "arrow.uturn.backward") { rect = full; note = "The whole picture is kept." }
+                GlassButton(title: "Find plain borders", symbol: "wand.and.rays") {
+                    fields.clearMargins()
+                    Task { await detect() }
+                }.disabled(detection != nil || image == nil)
+                GlassButton(title: "No crop", symbol: "arrow.uturn.backward") {
+                    fields.clearMargins()
+                    detection = nil; rect = full; note = "The whole picture is kept."
+                }.disabled(image == nil)
             }
             if source.edit != nil {
                 LinkText(text: "Undo all edits (back to the original)", color: Theme.danger, size: 12) { library.applyEdit(target, nil) }
@@ -337,7 +420,9 @@ struct CropEditor: View {
             m[keyPath: k] = max(0, v)
             // Never less than one pixel left in either direction.
             let w = size.width - m.left - m.right, h = size.height - m.top - m.bottom
-            guard w >= 1, h >= 1 else { return }
+            guard image != nil, w >= 1, h >= 1 else { return }
+            detection = nil
+            note = ""
             rect = PixelRect(x: m.left, y: m.top, width: w, height: h)
         })
     }
@@ -345,33 +430,30 @@ struct CropEditor: View {
 
 /// "Left [ 24 ] − +" — a number of pixels, typed or stepped one at a time.
 private struct MarginField: View {
+    let fields: EditFields
     let title: String
     @Binding var value: Int
-    @State private var text = ""
-    /// Typed into since it last showed the value: only then does leaving the field set it (a sheet
-    /// focuses its first field on its own — that alone must not write a stale number back).
-    @State private var dirty = false
     @FocusState private var focused: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: Space.xs) {
             Text(title).zfont(11, .bold).foregroundStyle(Theme.muted)
             HStack(spacing: Space.xs) {
-                TextField("", text: Binding(get: { text }, set: { if $0 != text { text = $0; dirty = true } }))
+                TextField("", text: fields.binding(title, showing: "\(value)"))
                     .textFieldStyle(.plain).zfont(13).monospacedDigit().frame(width: 52)
+                    .accessibilityLabel(title)
                     .focused($focused).fieldChrome(focused: focused)
-                    .onSubmit { commit() }
-                    .onChange(of: focused) { _, f in if !f { commit() } }
-                Stepper("", value: $value, in: 0...100_000).labelsHidden()
+                    .onSubmit { _ = fields.finishMargin(title, value: $value) }
+                    .onChange(of: focused) { _, f in
+                        if !f { _ = fields.finishMargin(title, value: $value, discardInvalid: true) }
+                    }
+                Stepper(title, onIncrement: { step(1) }, onDecrement: { step(-1) }).labelsHidden()
             }
         }
-        .onAppear { text = "\(value)" }
-        .onChange(of: value) { _, v in if !dirty { text = "\(v)" } }
     }
 
-    private func commit() {
-        if dirty, let v = Int(text.trimmingCharacters(in: .whitespaces)) { value = v }
-        dirty = false
-        text = "\(value)"
+    private func step(_ delta: Int) {
+        guard fields.finishMargin(title, value: $value) else { return }
+        value = max(0, value + delta)
     }
 }

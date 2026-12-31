@@ -109,6 +109,54 @@ import Testing
         #expect(try Data(contentsOf: source) == data)
     }
 
+    @Test func exportCannotOverwriteADraftThroughAFolderLink() throws {
+        let t = try TempCollection(), c = t.collection
+        let m = try imageMeme(t, "a.png", FakePictures.data("h"))
+        let staged = try c.staging.add(file: t.file("b.png", FakePictures.data("v")), source: "test")
+        let file = c.staging.fileURL(staged)
+        let out = try outDir()
+        defer { try? FileManager.default.removeItem(at: out) }
+        let link = out.appendingPathComponent("alias")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: file.deletingLastPathComponent())
+        #expect(throws: CollectionError.self) {
+            try c.export(m.id, as: .stored, to: link.appendingPathComponent(file.lastPathComponent))
+        }
+        #expect(try Data(contentsOf: file) == FakePictures.data("v"))
+    }
+
+    @Test func exportingOrConvertingDamagedMediaPreservesWorkingCopies() throws {
+        let t = try TempCollection(), c = t.collection
+        let good = FakePictures.data("h")
+        let m = try imageMeme(t, "a.bmp", good)
+        let source = try #require(try c.memes.primaryAsset(of: m.id))
+        try FakePictures.data("v").write(to: c.media.url(sha256: source.sha256, ext: source.ext))
+        let out = try outDir()
+        defer { try? FileManager.default.removeItem(at: out) }
+        for (choice, name) in [(ExportChoice.stored, "a.bmp"), (.format(.png), "a.png")] {
+            let file = out.appendingPathComponent(name)
+            try good.write(to: file)
+            #expect(throws: CollectionError.self) {
+                try c.export(m.id, as: choice, to: file, analyzer: FakePlatform.analyzer)
+            }
+            #expect(try Data(contentsOf: file) == good)
+        }
+        #expect(throws: CollectionError.self) {
+            try c.convertMeme(m.id, keepOriginal: true, analyzer: FakePlatform.analyzer)
+        }
+        #expect(try c.memes.assets(of: m.id) == [source])
+    }
+
+    @Test func deletedMediaCannotBeConverted() throws {
+        let t = try TempCollection(), c = t.collection
+        let m = try imageMeme(t, "a.bmp", FakePictures.data("h"))
+        try c.memes.delete(m.id)
+        let before = try c.memes.assets(of: m.id)
+        #expect(throws: CollectionError.self) {
+            try c.convertMeme(m.id, keepOriginal: false, analyzer: FakePlatform.analyzer)
+        }
+        #expect(try c.memes.assets(of: m.id) == before)
+    }
+
     @Test func exportNameFallsBackToTextAndIsSanitized() throws {
         let t = try TempCollection()
         let c = t.collection
@@ -163,7 +211,7 @@ import Testing
         let p = try c.convertMeme(keep.id, keepOriginal: true, analyzer: FakePlatform.analyzer)
         #expect(p.ext == "png" && p.sourceExt == "bmp")
         #expect(try c.formats(of: keep.id).original?.ext == "bmp")
-        #expect(try c.formats(of: keep.id).primary == c.memes.primaryAsset(of: keep.id))
+        #expect(try c.formats(of: keep.id).primary == p)
 
         _ = try c.convertMeme(drop.id, keepOriginal: false, analyzer: FakePlatform.analyzer)
         #expect(try c.formats(of: drop.id).original == nil)

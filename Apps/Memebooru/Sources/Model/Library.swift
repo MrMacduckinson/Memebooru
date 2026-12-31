@@ -5,6 +5,9 @@ import AVFoundation
 import VideoToolbox
 import MemebooruCore
 import MemebooruPlatformApple
+#if os(macOS)
+import SystemConfiguration
+#endif
 
 /// UI tests launch the app with `-uiTestCollection <path>` (Debug builds only): it opens that collection,
 /// remembers nothing (preferences go to a throwaway domain) and stays off the network.
@@ -229,7 +232,6 @@ final class Library {
     private(set) var tags: [TagIndexEntry] = []
     private var suggestionsByUsage: [TagSuggestion] = []
     var busy: String?                       // progress label
-    private(set) var busyProgress = 0       // items done so far (for live count)
     private(set) var busyCancellable = false
     private var activeTask: Task<Void, Never>?
     private var wayback: WaybackWorker?
@@ -256,7 +258,11 @@ final class Library {
     private var previewsInFlight: Set<URL> = []
     private(set) var failedPreviews: Set<URL> = []
 
-    func cancelActiveImport() { activeTask?.cancel(); busy = "Stopping…" }
+    func cancelActiveImport() {
+        guard busyCancellable, let activeTask else { return }
+        activeTask.cancel()
+        busy = "Stopping…"
+    }
 
     // navigation
     var selection: MemeID?
@@ -315,7 +321,7 @@ final class Library {
 
     /// `remember`: open this one again at the next launch.
     func open(_ url: URL, remember: Bool = true) {
-        guard busy == nil else {
+        guard canUndo else {
             errorMessage = "Wait for the current operation to finish before switching collections."
             return
         }
@@ -323,11 +329,13 @@ final class Library {
         if !UITesting.active { SharedCollection.shareMachineID() }
         do {
             let c = try Collection.openOrCreate(at: url)
-            if c.deviceName == ProcessInfo.processInfo.hostName {
+            if c.deviceName == Collection.localHostName {
                 #if os(iOS)
                 try? c.renameDevice(UIDevice.current.name)
                 #else
-                if let n = Host.current().localizedName { try? c.renameDevice(n) }
+                if let name = SCDynamicStoreCopyComputerName(nil, nil) as String?, name != c.deviceName {
+                    try? c.renameDevice(name)
+                }
                 #endif
             }
             stopAudioPreview()
@@ -733,7 +741,7 @@ final class Library {
     func loadQuoted(of id: MemeID) { runThread("Loading quoted tweet…") { _ = try await $0.loadQuoted(of: id) } }
 
     private func runThread(_ label: String, _ body: @escaping @Sendable (TweetThreadLoader) async throws -> Void) {
-        guard let loader = threadLoader() else { return }
+        guard busy == nil, let loader = threadLoader() else { return }
         busy = label
         Task.detached {
             let result = await Result { try await body(loader) }
@@ -944,7 +952,7 @@ final class Library {
     func commitSelected() { commitBatch(selectedStaged, skipDuplicates: false) }
 
     private func commitBatch(_ items: [StagedItem], skipDuplicates: Bool) {
-        guard let c = collection, let staging, !items.isEmpty, activeTask == nil, busy == nil else { return }
+        guard let c = collection, let staging, !items.isEmpty, canUndo, finishStagedEditing() else { return }
         busy = skipDuplicates ? "Checking for duplicates…" : "Committing…"
         busyCancellable = true
         dismissUndo()
@@ -996,7 +1004,7 @@ final class Library {
 
     @discardableResult
     private func discard(_ items: [StagedItem]) -> Bool {
-        guard let c = collection, !items.isEmpty else { return false }
+        guard busy == nil, let c = collection, !items.isEmpty else { return false }
         if let item = items.first(where: { $0.id == stagingEditor?.id }), saveStagedEditor(item) == nil { return false }
         do {
             let summary = try c.discardStaged(items)
@@ -1055,12 +1063,11 @@ final class Library {
     func importLikes() { importX(.likes) }
     func importBookmarks() { importX(.bookmarks) }
 
-    /// All of them, straight into the collection: paced like scrolling, 429s waited out, resumable
-    /// (stop any time; the next run continues), later runs only fetch what's new. One undo step.
+    /// Fetch into Staging. Stopping leaves the completed drafts available for review.
     private func importX(_ feed: XImporter.Feed) {
+        guard busy == nil, activeTask == nil else { return }
         loadXSessionIfNeeded()
         guard let staging, let session = xSession else { presentXLogin = true; return }
-        guard activeTask == nil else { return }
         let name = feed.rawValue
         busy = "Importing x.com \(name)…"
         busyCancellable = true
@@ -1074,12 +1081,15 @@ final class Library {
                 try await importer.importFeed(feed, limit: 0, extraTags: [feed == .likes ? "liked" : "bookmarked"],
                                               onProgress: { p in
                     last.value = p
-                    Task { @MainActor in self.busy = xImportLabel(name, p) }
+                    Task { @MainActor in
+                        guard self.staging === staging, self.activeTask?.isCancelled == false else { return }
+                        self.busy = xImportLabel(name, p)
+                    }
                 })
             }
             await MainActor.run {
                 self.busy = nil; self.busyCancellable = false; self.activeTask = nil
-                self.reloadAll(); self.reloadStaging()
+                self.reloadStaging()
                 switch result {
                 case .success(let p):
                     if p.staged == 0 && p.skipped == 0 {
@@ -1149,48 +1159,100 @@ final class Library {
         refreshWayback()
     }
 
-    func stage(urls: [URL], then: (@MainActor ([StagedItem]) -> Void)? = nil) {
-        guard let staging else { return }
-        busy = "Importing…"
-        Task.detached { [staging] in
-            let report = try? FolderImporter(staging: staging).importFiles(urls)
-            await MainActor.run {
-                self.busy = nil
-                self.reloadStaging()
-                if let r = report, !r.skipped.isEmpty { self.errorMessage = "Skipped \(r.skipped.count) file(s)" }
-                let uncommon = report?.staged.filter { $0.compatibility == .uncommon }.count ?? 0
-                if uncommon > 0 {
-                    self.notice = "\(uncommon == 1 ? "1 file is" : "\(uncommon) files are") in an uncommon format. Staging suggests converting \(uncommon == 1 ? "it" : "them") to a popular one before adding."
-                    self.noticeAction = .staging
-                }
-                self.section = .staging
-                then?(report?.staged ?? [])
-            }
+    func pickerSelection<T>(_ result: Result<T, Error>) -> T? {
+        do { return try result.get() }
+        catch CocoaError.userCancelled, is CancellationError { return nil }
+        catch { errorMessage = error.localizedDescription; return nil }
+    }
+
+    private func importDestination() throws -> StagingArea {
+        guard let staging else { throw CollectionError("Open a collection first.") }
+        guard busy == nil else { throw CollectionError("Wait for the current operation to finish.") }
+        return staging
+    }
+
+    private func revealDrafts(_ items: [StagedItem]) {
+        guard go(.staging) else {
+            reloadStaging()
+            notice = "Added to Staging."
+            noticeAction = .staging
+            return
         }
+        stagingSelecting = false
+        if let kind = stagingKind, items.contains(where: { $0.kind != kind }) { stagingKind = nil }
+        if !stagingFilter.isEmpty, Self.matching(items, stagingFilter).count != items.count { stagingFilter = "" }
     }
 
-    func stage(text: String) {
-        do { try staging?.add(text: text, source: "paste"); reloadStaging(); section = .staging } catch { errorMessage = "\(error)" }
+    func stage(text: String) throws {
+        guard text.contains(where: { !$0.isWhitespace }) else { throw CollectionError("Enter some text.") }
+        let item = try importDestination().add(text: text, source: "paste")
+        revealDrafts([item])
     }
 
-    func importTweet(_ url: String) {
-        guard let staging else { return }
+    func importTweet(_ url: String) async throws {
+        let staging = try importDestination()
+        guard let id = TweetImporter.tweetID(from: url.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            throw CollectionError("Enter a tweet URL or numeric ID.")
+        }
         busy = "Fetching tweet…"
+        defer { busy = nil }
         let http = platform.http
-        Task.detached { [staging] in
-            let importer = TweetImporter(staging: staging, source: FxTwitterSource(http: http), http: http)
-            do { _ = try await importer.importTweet(url) } catch { await MainActor.run { self.errorMessage = "\(error)" } }
-            await MainActor.run { self.busy = nil; self.reloadStaging(); self.section = .staging }
+        let importer = TweetImporter(staging: staging, source: FxTwitterSource(http: http), http: http)
+        let item = try await importer.importTweet(id)
+        revealDrafts([item])
+    }
+
+    @discardableResult
+    func stage(urls: [URL], then: (@MainActor ([StagedItem]) -> Void)? = nil) -> Bool {
+        importFiles(urls, label: "Importing…", then: then) { staging in
+            try FolderImporter(staging: staging).importFiles(urls)
         }
     }
 
     func importTelegramExport(_ dir: URL) {
-        guard let staging else { return }
-        busy = "Importing Telegram export…"
-        Task.detached { [staging] in
-            do { _ = try TelegramExportImporter(staging: staging).importExport(at: dir) } catch { await MainActor.run { self.errorMessage = "\(error)" } }
-            await MainActor.run { self.busy = nil; self.reloadStaging(); self.section = .staging }
+        importFiles([dir], label: "Importing Telegram export…") { staging in
+            try TelegramExportImporter(staging: staging).importExport(at: dir)
         }
+    }
+
+    @discardableResult
+    private func importFiles(_ urls: [URL], label: String, then: (@MainActor ([StagedItem]) -> Void)? = nil,
+                             read: @escaping @Sendable (StagingArea) throws -> ImportReport) -> Bool {
+        let staging: StagingArea
+        do {
+            staging = try importDestination()
+            guard !urls.isEmpty, urls.allSatisfy(\.isFileURL) else { throw CollectionError("Choose local files or folders.") }
+        } catch { errorMessage = "\(error)"; return false }
+        busy = label
+        let scoped = urls.filter { $0.startAccessingSecurityScopedResource() }
+        Task {
+            defer { scoped.forEach { $0.stopAccessingSecurityScopedResource() } }
+            let result = await MediaLoader.run { Result { try read(staging) } }
+            busy = nil
+            do {
+                let report = try result.get()
+                if !report.staged.isEmpty {
+                    revealDrafts(report.staged)
+                    if report.staged.contains(where: { $0.compatibility == .uncommon }) {
+                        notice = "Some files use uncommon formats. You can convert them in Staging."
+                        noticeAction = .staging
+                    }
+                    if section == .staging && openStaged == nil && detailStack.isEmpty { then?(report.staged) }
+                }
+                if !report.skipped.isEmpty {
+                    let examples = report.skipped.prefix(4).map { url, reason in
+                        "\(url.lastPathComponent) — \(reason)"
+                    }
+                    errorMessage = (["Skipped \(plural(report.skipped.count, "file"))."] + examples).joined(separator: "\n")
+                } else if report.staged.isEmpty {
+                    errorMessage = "No supported files or messages were found."
+                }
+            } catch {
+                reloadStaging()
+                errorMessage = "\(error)"
+            }
+        }
+        return true
     }
 
     @discardableResult
@@ -1217,8 +1279,13 @@ final class Library {
     func stagedFileURL(_ item: StagedItem) -> URL? { staging?.fileURL(item) }
 
     /// Commits in the background; the item leaves the list at once, so reviewing never waits on a commit.
-    func commit(_ item: StagedItem) {
-        guard let staging, committing.insert(item.id).inserted else { return }
+    func commit(_ draft: StagedItem) {
+        guard busy == nil, let staging, !committing.contains(draft.id),
+              let item = saveStagedEditor(draft) else { return }
+        committing.insert(item.id)
+        if openStaged == item.id {
+            openStaged = (stagedNeighbor(of: item.id, 1) ?? stagedNeighbor(of: item.id, -1))?.id
+        }
         stagedItems.removeAll { $0.id == item.id }
         if stagingEditor?.id == item.id { stagingEditor = nil }
         pruneStagingSelection()
@@ -1290,7 +1357,7 @@ final class Library {
 
     /// Store a meme that only exists in an uncommon format in its popular format too.
     func convertMeme(_ id: MemeID, keepOriginal: Bool, done: @escaping @MainActor () -> Void = {}) {
-        guard let c = collection, let p = formats(of: id).primary, let meme = meme(id),
+        guard busy == nil, let c = collection, let p = formats(of: id).primary, let meme = meme(id),
               let target = FormatPolicy.popularTarget(kind: meme.kind, ext: p.ext, codecs: p.codecs) else { return }
         busy = "Converting \(p.formatLabel) → \(target.label)…"
         let analyzer = analyzer
@@ -1465,7 +1532,6 @@ final class Library {
     /// Commit or discard the open item and go straight on to the next one (or back to the grid at the end).
     func commitAndAdvance(_ item: StagedItem) {
         guard openStaged == item.id, detailStack.isEmpty else { return }
-        openStaged = (stagedNeighbor(of: item.id, 1) ?? stagedNeighbor(of: item.id, -1))?.id
         commit(item)
     }
     func discardAndAdvance(_ item: StagedItem) {
@@ -1633,14 +1699,6 @@ import UIKit
 typealias PlatformImage = UIImage
 extension Image { init(platform: PlatformImage) { self.init(uiImage: platform) } }
 #endif
-
-
-/// Thread-safe counter for live import progress.
-final class ImportProgressBox: @unchecked Sendable {
-    private let lock = NSLock(); private var _v = 0
-    var value: Int { lock.lock(); defer { lock.unlock() }; return _v }
-    func bump() { lock.lock(); _v += 1; lock.unlock() }
-}
 
 
 /// Last progress seen by a background import (read once it ends).

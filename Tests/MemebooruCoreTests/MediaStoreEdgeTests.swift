@@ -113,6 +113,37 @@ private final class Box<T>: @unchecked Sendable {
         #expect(throws: (any Error).self) { try store.put(t.url.appendingPathComponent("missing.png")) }
     }
 
+    @Test func corruptDuplicateNeverConsumesTheGoodVideo() throws {
+        let t = try TempCollection(), store = t.collection.media
+        let video = Data(repeating: 0x31, count: (3 << 20) + 1)
+        let src = try t.file("input.mp4", video)
+        let stored = try store.put(src)
+        var damaged = video
+        damaged[damaged.endIndex - 1] ^= 1       // same size, mismatch beyond the first read chunk
+        try damaged.write(to: stored.url)
+        #expect(throws: CollectionError.self) { try store.put(src) }
+        #expect(throws: CollectionError.self) { try store.put(src, move: true) }
+        #expect(throws: CollectionError.self) { try store.put(data: video, ext: "mp4") }
+        #expect(try MediaStore.sha256(of: src) == stored.sha256)
+        #expect(try Data(contentsOf: stored.url) == damaged)
+        try video.write(to: stored.url)
+        #expect(try !store.put(stored.url, move: true).wasNew)
+        #expect(try !store.put(src, move: true).wasNew)
+        #expect(!FileManager.default.fileExists(atPath: src.path))
+        #expect(try MediaStore.sha256(of: stored.url) == stored.sha256)
+    }
+
+    @Test func aLinkAtTheDestinationCannotConsumeItsTarget() throws {
+        let t = try TempCollection(), store = t.collection.media
+        let file = try t.file("input.png", "only copy")
+        let target = store.url(sha256: try MediaStore.sha256(of: file), ext: "png")
+        let fm = FileManager.default
+        try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fm.createSymbolicLink(at: target, withDestinationURL: file)
+        #expect(throws: CollectionError.self) { try store.put(file, move: true) }
+        #expect(try Data(contentsOf: file) == Data("only copy".utf8))
+    }
+
     /// Several writers storing the same new content at once (e.g. two duplicates committed together):
     /// every one succeeds, exactly one file results, and nobody sees it half-written.
     @Test(arguments: [false, true])

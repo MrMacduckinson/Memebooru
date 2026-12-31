@@ -34,7 +34,8 @@ public final class TagRegistry: @unchecked Sendable {
     }
 
     public func get(name: String) throws -> Tag? {
-        try db.first("SELECT \(Self.cols) FROM tag WHERE name = ?", [name], Self.tag)
+        guard !name.utf8.contains(0) else { return nil }
+        return try db.first("SELECT \(Self.cols) FROM tag WHERE name = ?", [name], Self.tag)
     }
 
     /// Canonical tag for a name *or* alias. `nil` if unknown.
@@ -107,8 +108,16 @@ public final class TagRegistry: @unchecked Sendable {
         }
     }
 
+    /// Mutations use the local ID, but the operation log uses the name. Validate both under the same lock.
+    @discardableResult
+    private func current(_ tag: Tag) throws -> Tag {
+        guard let current = try get(id: tag.id), current.name == tag.name else { throw TagError("tag changed") }
+        return current
+    }
+
     public func setKind(_ tag: Tag, _ kind: TagKind) throws {
         try db.transaction {
+            try current(tag)
             try db.run("UPDATE tag SET kind = ? WHERE id = ?", [kind.rawValue, tag.id])
             try oplog.record(entity: "tag", id: tag.name, field: "kind", value: kind.rawValue)
         }
@@ -117,7 +126,7 @@ public final class TagRegistry: @unchecked Sendable {
     public func rename(_ tag: Tag, to raw: String) throws -> Tag {
         let name = try TagName.normalize(raw)
         return try db.transaction {
-            guard let current = try get(id: tag.id), current.name == tag.name else { throw TagError("tag changed") }
+            let current = try self.current(tag)
             if name == current.name { return current }
             try renameSilently(current, to: name)
             try oplog.record(entity: "tag", id: tag.name, field: "rename", value: name)
@@ -131,13 +140,16 @@ public final class TagRegistry: @unchecked Sendable {
         }
         try db.run("DELETE FROM tag_alias WHERE name = ?", [name])
         try db.run("UPDATE tag SET name = ? WHERE id = ?", [name, tag.id])
-        // The link keeps its tag ID, but its last-write clock is keyed by name.
+        try moveLinkClocks(from: tag.name, to: name)
+    }
+
+    private func moveLinkClocks(from oldName: String, to name: String) throws {
         try db.run("""
             INSERT INTO field_clock(entity, entity_id, field, hlc)
             SELECT entity, entity_id, ?, hlc FROM field_clock WHERE entity = 'meme_tag' AND field = ?
             ON CONFLICT(entity, entity_id, field) DO UPDATE SET hlc = max(hlc, excluded.hlc)
-            """, [name, tag.name])
-        try db.run("DELETE FROM field_clock WHERE entity = 'meme_tag' AND field = ?", [tag.name])
+            """, [name, oldName])
+        try db.run("DELETE FROM field_clock WHERE entity = 'meme_tag' AND field = ?", [oldName])
     }
 
     /// Remote additions/removals can still use a previous spelling. Local lookups must leave it free.
@@ -157,6 +169,7 @@ public final class TagRegistry: @unchecked Sendable {
 
     public func delete(_ tag: Tag) throws {
         try db.transaction {
+            try current(tag)
             try db.run("DELETE FROM tag WHERE id = ?", [tag.id])
             try oplog.record(entity: "tag", id: tag.name, field: "deleted", value: "1")
         }
@@ -167,6 +180,7 @@ public final class TagRegistry: @unchecked Sendable {
     public func addAlias(_ raw: String, to tag: Tag) throws {
         let alias = try TagName.normalize(raw)
         try db.transaction {
+            try current(tag)
             if let clash = try resolve(alias) {
                 if clash.id == tag.id { return }
                 throw TagError("'\(alias)' already used by '\(clash.name)'")
@@ -195,14 +209,50 @@ public final class TagRegistry: @unchecked Sendable {
     public func merge(_ source: Tag, into target: Tag) throws {
         guard source.id != target.id else { return }
         try db.transaction {
-            try db.run("INSERT OR IGNORE INTO meme_tag(meme_id, tag_id) SELECT meme_id, ? FROM meme_tag WHERE tag_id = ?",
-                       [target.id, source.id])
-            try db.run("DELETE FROM meme_tag WHERE tag_id = ?", [source.id])
-            try db.run("UPDATE tag_alias SET tag_id = ? WHERE tag_id = ?", [target.id, source.id])
-            try db.run("DELETE FROM tag WHERE id = ?", [source.id])
-            try db.run("INSERT INTO tag_alias(name, tag_id) VALUES (?, ?)", [source.name, target.id])
+            try current(source)
+            try current(target)
+            // Reassert the union for independent histories, including two removals delivered out of order.
+            let shared = try db.query("""
+                SELECT a.entity_id, EXISTS (
+                    SELECT 1 FROM meme_tag mt WHERE mt.meme_id = a.entity_id AND mt.tag_id IN (?, ?)
+                ) FROM field_clock a JOIN field_clock b ON b.entity = a.entity AND b.entity_id = a.entity_id
+                WHERE a.entity = 'meme_tag' AND a.field = ? AND b.field = ?
+                """, [source.id, target.id, source.name, target.name]) { ($0.string(0), $0.int(1) != 0) }
+            try mergeSilently(source, into: target)
             try oplog.record(entity: "tag", id: source.name, field: "merge", value: target.name)
+            for (id, present) in shared {
+                try oplog.record(entity: "meme_tag", id: id, field: target.name, value: present ? "add" : "remove")
+            }
         }
+    }
+
+    func mergeSilently(_ source: Tag, into target: Tag, replaying merge: HLC? = nil) throws {
+        guard source.id != target.id else { return }
+        try db.run("INSERT OR IGNORE INTO meme_tag(meme_id, tag_id) SELECT meme_id, ? FROM meme_tag WHERE tag_id = ?",
+                   [target.id, source.id])
+        if let merge {
+            // Compare both spellings before collapsing their clocks. Offline writers may only have
+            // seen one spelling each. Use the winning edit when a different writer is involved or
+            // a later removal arrived first. Preserve the union for older single-writer logs, which
+            // did not record an explicit add after merging a live link with a removed one.
+            try db.run("""
+                DELETE FROM meme_tag WHERE tag_id = ? AND meme_id IN (
+                    SELECT a.entity_id FROM field_clock a
+                    JOIN field_clock b ON b.entity = a.entity AND b.entity_id = a.entity_id
+                    JOIN oplog winner ON winner.hlc = max(a.hlc, b.hlc)
+                      AND winner.entity = a.entity AND winner.entity_id = a.entity_id
+                    LEFT JOIN oplog earlier ON earlier.hlc = min(a.hlc, b.hlc)
+                      AND earlier.entity = a.entity AND earlier.entity_id = a.entity_id
+                    WHERE a.entity = 'meme_tag' AND a.field = ? AND b.field = ?
+                      AND winner.value = 'remove'
+                      AND (winner.hlc > ? OR winner.device_id <> ? OR earlier.device_id <> ?)
+                )
+                """, [target.id, source.name, target.name, merge.description, merge.device, merge.device])
+        }
+        try moveLinkClocks(from: source.name, to: target.name)
+        try db.run("UPDATE tag_alias SET tag_id = ? WHERE tag_id = ?", [target.id, source.id])
+        try db.run("DELETE FROM tag WHERE id = ?", [source.id])
+        try db.run("INSERT INTO tag_alias(name, tag_id) VALUES (?, ?)", [source.name, target.id])
     }
 
     // MARK: - Autocomplete
