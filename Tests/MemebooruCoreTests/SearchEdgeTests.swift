@@ -353,6 +353,16 @@ import Testing
         #expect(try s.t.collection.ids("-thread") == [s.post.id])
     }
 
+    @Test func countRespectsChainVisibilityWithoutDecodingPayloads() throws {
+        let s = try seeded()
+        let c = s.t.collection
+        try c.db.run("UPDATE meme SET payload = '{' WHERE id = ?", [s.parent.id.rawValue])
+        #expect(throws: DecodingError.self) { try c.search.search("chain") }
+        #expect(try c.search.count(Query.parse("")) == 1)
+        #expect(try c.search.count(Query.parse("chain")) == 2)
+        #expect(try c.search.count(Query.parse("thread \"parent\" -quoted")) == 1)
+    }
+
     @Test func anAliasOfTheChainTagAsksForChainToo() throws {
         // A query that requires the chain tag (by an alias) would otherwise always come back empty.
         let s = try seeded()

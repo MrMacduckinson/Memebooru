@@ -2,6 +2,9 @@ import Foundation
 import CoreGraphics
 import ImageIO
 import Testing
+#if os(macOS)
+import SwiftUI
+#endif
 import MemebooruCore
 @testable import Memebooru
 
@@ -131,6 +134,85 @@ import MemebooruCore
 
 @MainActor
 @Suite(.serialized) struct PostSearchTests {
+    #if os(macOS)
+    @Test func keyboardCompletesTheSelectedTagWithoutSubmittingOtherTerms() async throws {
+        let f = try AppFixture(); defer { f.tearDown() }
+        let l = f.library
+        try f.collection.memes.insert(Meme(kind: .image), tags: ["snow", "snowfall"])
+        l.reloadAll()
+        l.query = "blue -snzz sea"
+        let window = NSWindow(contentRect: NSRect(x: -3000, y: 0, width: 440, height: 300),
+                              styleMask: .titled, backing: .buffered, defer: false)
+        defer { window.orderOut(nil); window.contentView = nil }
+        let host = NSHostingView(rootView: SearchBox(availableHeight: 300).environment(l))
+        window.contentView = host
+        window.makeKeyAndOrderFront(nil)
+        func field(in view: NSView) -> NSTextField? {
+            if let text = view as? NSTextField, text.isEditable { return text }
+            for child in view.subviews { if let text = field(in: child) { return text } }
+            return nil
+        }
+        try await f.eventually("editable search field", timeout: 2) { field(in: host) != nil }
+        let text = try #require(field(in: host))
+        window.makeFirstResponder(text)
+        try await f.eventually("search focus", timeout: 2) { window.firstResponder is NSTextView }
+        let editor = try #require(window.firstResponder as? NSTextView)
+        editor.setSelectedRange(NSRange(location: 8, length: 0))
+        try await f.eventually("initial search", timeout: 2) { !l.searchPending }
+        try await Task.sleep(for: .milliseconds(250))
+        func press(_ character: String, _ key: UInt16) async throws {
+            try await Task.sleep(for: .milliseconds(100))
+            let event = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero,
+                modifierFlags: key == 36 ? [] : [.function, .numericPad], timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber, context: nil, characters: character,
+                charactersIgnoringModifiers: character, isARepeat: false, keyCode: key))
+            window.sendEvent(event)
+        }
+        try await press("\u{F701}", 125)
+        try await press("\u{F701}", 125)
+        try await press("\r", 36)
+        try await f.eventually("keyboard completion", timeout: 2) { editor.string == "blue -snowfall sea" }
+        #expect(l.query == "blue -snowfall sea")
+        #expect(window.firstResponder === editor)
+        #expect(editor.selectedRange() == NSRange(location: 15, length: 0))
+    }
+    #endif
+
+    @Test func explicitTagSearchAndDeletionRefreshTheVisibleIndexImmediately() throws {
+        let f = try AppFixture(); defer { f.tearDown() }
+        let l = f.library, c = f.collection
+        let sky = Meme(kind: .image), sea = Meme(kind: .image)
+        try c.memes.insert(sky, tags: ["sky"])
+        try c.memes.insert(sea, tags: ["sea"])
+        l.reloadAll()
+        l.search(tag: "sky")
+        #expect(l.results.map(\.id) == [sky.id])
+        #expect(l.delete(sky.id))
+        #expect(l.memeCount == 1 && l.resultCount == 0)
+        #expect(l.tags.first { $0.tag.name == "sky" }?.isDead == true)
+        #expect(l.suggestions(for: "sk").isEmpty)
+        l.undoLast()
+        #expect(l.memeCount == 2 && l.resultCount == 1)
+        #expect(l.suggestions(for: "sk").first?.usage == 1)
+        #expect(l.results.map(\.id) == [sky.id])
+    }
+
+    @Test func addingAndRemovingAnAliasUpdatesAnOpenSearch() throws {
+        let f = try AppFixture(); defer { f.tearDown() }
+        let l = f.library, post = Meme(kind: .image)
+        try f.collection.memes.insert(post, tags: ["sky"])
+        l.reloadAll()
+        l.query = "clouds"
+        l.runSearch(reset: true)
+        #expect(l.results.isEmpty)
+        let tag = try #require(l.tags.first { $0.tag.name == "sky" }?.tag)
+        l.addAlias("clouds", to: tag)
+        #expect(l.results.map(\.id) == [post.id])
+        #expect(l.suggestions(for: "cl").first?.isAlias == true)
+        l.removeAlias("clouds")
+        #expect(l.results.isEmpty && l.suggestions(for: "cl").isEmpty)
+    }
+
     @Test func tweetDeletionRequiresTheReviewedSetAndPreservesThreadContext() throws {
         let f = try AppFixture(); defer { f.tearDown() }
         let l = f.library, c = f.collection
@@ -138,6 +220,14 @@ import MemebooruCore
         try c.memes.insert(tweet)
         try c.memes.insert(hidden, tags: [Collection.chainTag])
         try c.memes.insert(text, tags: ["tweet"])
+        l.reloadAll()
+        #expect(l.memeCount == 2 && l.resultCount == 2)
+        l.search(tag: Collection.chainTag)
+        #expect(l.memeCount == 2 && l.resultCount == 1)
+        l.removeTag(hidden.id, Collection.chainTag)
+        #expect(l.memeCount == 3 && l.resultCount == 0)
+        try c.memes.addTag(hidden.id, Collection.chainTag)
+        l.reloadAll()
         let draft = try f.tweet("111", handle: "example", text: "pending")
         l.typedQuery = "only_some_posts"
         let request = try #require(l.reviewTweetDeletion())
@@ -284,8 +374,10 @@ import MemebooruCore
         let posts = (1...83).map { Meme(kind: .text, createdAt: Int64($0)) }
         for post in posts { try f.collection.memes.insert(post, tags: ["ocean"]) }
         l.query = "ocean"
-        l.runSearch(reset: true)
-        #expect(l.results.count == 80)
+        #expect(l.searchPending)
+        #expect(l.submitSearch())
+        #expect(!l.searchPending && l.results.count == 80 && l.resultCount == 83)
+        #expect(l.postPosition(posts[4].id) == "79 of 83")
         l.openDetail(posts[4].id)
         l.openDetailReplacing(posts[3].id)
         let next = try #require(l.neighbor(of: posts[3].id, 1))
@@ -295,7 +387,15 @@ import MemebooruCore
         #expect(l.neighbor(of: next, 1) == posts[1].id)
         l.removeTag(next, "ocean")
         l.popDetailImmediate()
+        l.reloadAll()
+        #expect(l.resultCount == 82)
         #expect(l.results.map(\.id) == posts.reversed().map(\.id).filter { $0 != next })
+        l.openDetail(posts[1].id)
+        l.openDetailReplacing(posts[0].id)
+        l.popDetailImmediate()
+        #expect(l.selection == posts[0].id)
+        l.search(tag: "oce*")
+        #expect(l.selection == nil && l.results.count == 80)
     }
 
     @Test func oldGridCannotAppendToANewSearchDuringDebounce() throws {

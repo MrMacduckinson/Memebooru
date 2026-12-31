@@ -4,6 +4,29 @@ import Testing
 
 /// Pure parsing: `Query.parse` never fails, whatever is typed into the search box.
 @Suite struct QueryParserEdgeTests {
+    @Test func completeInsideAWordPreservesOtherTermsAndExclusion() throws {
+        let line = "\"🌊 blue\"\t-СНzz   lake"
+        let caret = try #require(line.firstIndex(of: "z"))
+        let completion = try #require(Query.completion(in: line, at: caret))
+        #expect(completion.prefix == "сн")
+        let edit = completion.replacing(with: "снег")
+        #expect(edit.line == "\"🌊 blue\"\t-снег   lake")
+        #expect(edit.line[edit.caret...] == "lake")
+        #expect(Query.parse(edit.line).exclude == [.tag("снег")])
+    }
+
+    @Test func completionRespectsQuotesAndWhitespace() throws {
+        let line = "\"one two\"SK"
+        let completion = try #require(Query.completion(in: line, at: line.endIndex))
+        #expect(completion.prefix == "sk")
+        let edit = completion.replacing(with: "sky")
+        #expect(edit.line == "\"one two\"sky " && edit.caret == edit.line.endIndex)
+        #expect(Query.completion(in: "sk", at: line.endIndex) == nil)
+        for value in ["", "-", "one\t", "sky -", "sky -*", "s*y", "--t", "\"one two", "-\"one two\"", "a\"b"] {
+            #expect(Query.completion(in: value, at: value.endIndex) == nil)
+        }
+    }
+
     @Test(arguments: ["", " ", "     ", "\t", "\n", " \t \n\r ", "\u{00A0}\u{2003}"])
     func blankInputIsEmpty(_ line: String) {
         let q = Query.parse(line)

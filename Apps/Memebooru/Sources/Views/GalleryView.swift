@@ -6,34 +6,50 @@ struct GalleryView: View {
 
     var body: some View {
         GeometryReader { geo in
-            ScrollView {
-                VStack(alignment: .leading, spacing: Space.l) {
-                    PageHeader(title: library.query.isEmpty ? "Posts" : "Search", subtitle: subtitle) {
-                        if !library.query.isEmpty { GlassButton(title: "Clear search", symbol: "xmark") { library.query = "" } }
-                    }
-                    if library.results.isEmpty {
-                        EmptyState(icon: library.query.isEmpty ? "photo.on.rectangle.angled" : "magnifyingglass",
-                                   title: library.query.isEmpty ? "No posts yet" : "Nothing found",
-                                   subtitle: library.query.isEmpty ? "Drop files anywhere in the window, or use Add in the header."
-                                                                   : "No posts match this search. Try fewer or different tags.")
-                    } else {
-                        GalleryGrid(width: geo.size.width) { box in
-                            ForEach(library.results, id: \.id) { m in
-                                GalleryCell(meme: m, box: box)
-                                    .onAppear { library.loadMoreIfNeeded(currentID: m.id) }
-                            }
-                        }
+            ScrollViewReader { proxy in
+                ScrollView {
+                    content(width: geo.size.width).pageInsets().id("galleryTop")
+                }
+                .onChange(of: library.query) { proxy.scrollTo("galleryTop", anchor: .top) }
+                .onChange(of: library.detailStack.isEmpty) { _, closed in
+                    if closed, let id = library.selection, library.results.contains(where: { $0.id == id }) {
+                        proxy.scrollTo(id)
                     }
                 }
-                .pageInsets()
             }
         }
         .pageBackground()
     }
 
+    private func content(width: CGFloat) -> some View {
+        VStack(alignment: .leading, spacing: Space.l) {
+            PageHeader(title: library.query.isEmpty ? "Posts" : "Search", subtitle: subtitle) {
+                if !library.query.isEmpty { GlassButton(title: "Clear search", symbol: "xmark") { library.search(tag: "") } }
+            }
+            if library.results.isEmpty {
+                if !library.searchPending {
+                    EmptyState(icon: library.query.isEmpty ? "photo.on.rectangle.angled" : "magnifyingglass",
+                               title: library.query.isEmpty ? "No posts yet" : "Nothing found",
+                               subtitle: library.query.isEmpty ? "Drop files anywhere in the window, or use Add in the header."
+                                                               : "No posts match this search. Try fewer or different tags.")
+                }
+            } else {
+                GalleryGrid(width: width) { box in
+                    ForEach(library.results, id: \.id) { m in
+                        GalleryCell(meme: m, box: box)
+                            .onAppear { library.loadMoreIfNeeded(currentID: m.id) }
+                    }
+                }
+                .disabled(library.searchPending)
+                .allowsHitTesting(!library.searchPending)
+            }
+        }
+    }
+
     private var subtitle: String {
-        let n = "\(library.results.count)\(library.nextCursor != nil ? "+" : "")"
-        return library.query.isEmpty ? "\(n) in \(library.name)" : "\(n) results for “\(library.query.trimmingCharacters(in: .whitespaces))”"
+        if library.searchPending { return "Searching…" }
+        let n = library.resultCount
+        return library.query.isEmpty ? "\(n) in \(library.name)" : "\(plural(n, "result")) for “\(library.query.trimmingCharacters(in: .whitespaces))”"
     }
 }
 
@@ -62,6 +78,11 @@ struct GalleryCell: View {
     var body: some View {
         Button { library.openDetail(meme.id) } label: {
             ThumbCell(meme: meme, size: fitted(in: box), hover: hovered)
+                .overlay {
+                    if library.selection == meme.id {
+                        Rectangle().stroke(Theme.link, lineWidth: 2).padding(-3)
+                    }
+                }
                 .frame(width: box.width, height: box.height)
                 .contentShape(Rectangle())
         }

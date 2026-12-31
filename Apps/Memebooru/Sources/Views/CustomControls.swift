@@ -68,7 +68,6 @@ struct EmptyState: View {
 
 /// A paused video loads its own first frame, even when opened without a neighbor prefetch.
 struct MediaPlayer: View {
-    @Environment(Library.self) private var library
     let url: URL
     var frameKey: String?
     var isAudio = false
@@ -76,6 +75,19 @@ struct MediaPlayer: View {
     var autoplay = false
     /// Start without sound; the speaker button turns it on.
     var startMuted = false
+
+    var body: some View {
+        MediaPlayback(url: url, frameKey: frameKey, isAudio: isAudio, autoplay: autoplay, startMuted: startMuted)
+            .id(url)
+    }
+}
+
+private struct MediaPlayback: View {
+    @Environment(Library.self) private var library
+    @Environment(\.isEnabled) private var enabled
+    let url: URL
+    let frameKey: String?
+    let isAudio, autoplay, startMuted: Bool
 
     @State private var player = AVPlayer()
     @State private var poster: CGImage?
@@ -115,19 +127,20 @@ struct MediaPlayer: View {
                 }
             }
         }
-        .onAppear {
-            guard FileManager.default.fileExists(atPath: url.path) else { failed = true; return }
+        // DetailNavigator keeps covered pages mounted but disables them.
+        .task(id: enabled) {
+            guard !Task.isCancelled else { return }
+            guard enabled, !failed else { suspend(); return }
+            guard FileManager.default.fileExists(atPath: url.path) else { failed = true; suspend(); return }
             // Back on screen (a list scrolled it away and back): carry on where it was, don't restart.
-            if (player.currentItem?.asset as? AVURLAsset)?.url == url {
-                if playing { player.play() }
-                if observer == nil { observe() }
-                return
+            if player.currentItem == nil {
+                player.replaceCurrentItem(with: AVPlayerItem(url: url))
+                muted = startMuted
+                player.isMuted = muted
+                playing = autoplay
             }
-            player.replaceCurrentItem(with: AVPlayerItem(url: url))
-            muted = startMuted
-            player.isMuted = muted
-            if autoplay { player.play(); playing = true }
-            observe()
+            if observer == nil { observe() }
+            if playing { player.play() }
         }
         .task(id: frameKey) {
             guard let frameKey, poster == nil, !failed else { return }
@@ -136,25 +149,31 @@ struct MediaPlayer: View {
         }
         .onReceive(player.publisher(for: \.currentItem).compactMap { $0?.publisher(for: \.status) }
             .switchToLatest().receive(on: DispatchQueue.main)) { status in
-            if status == .failed, !failed { failed = true; player.pause() }
+            if status == .failed, !failed { failed = true; playing = false; suspend() }
             if status == .readyToPlay, let d = player.currentItem?.duration.seconds, d.isFinite, d != dur { dur = d }
         }
-        .onReceive(NotificationCenter.default.publisher(for: .AVPlayerItemDidPlayToEndTime)) { notification in
+        .onReceive(NotificationCenter.default.publisher(for: .AVPlayerItemDidPlayToEndTime)
+            .receive(on: DispatchQueue.main)) { notification in
             guard let item = notification.object as? AVPlayerItem, item === player.currentItem else { return }
             playing = false
-            cur = dur
+            if !scrubbing { cur = dur }
         }
-        .onDisappear {
-            player.pause()
-            scrubbing = false
-            if let o = observer { player.removeTimeObserver(o); observer = nil }
-        }
+        .onDisappear { suspend() }
+    }
+
+    private func suspend() {
+        player.pause()
+        scrubbing = false
+        if let o = observer { player.removeTimeObserver(o); observer = nil }
     }
 
     private func observe() {
-        observer = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.25, preferredTimescale: 600), queue: .main) { t in
+        observer = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.25, preferredTimescale: 600), queue: .main) { _ in
             MainActor.assumeIsolated {
-                if !scrubbing, t.seconds.isFinite, abs(t.seconds - cur) >= 0.2 { cur = t.seconds }
+                guard observer != nil else { return }
+                // A tick queued before a seek can still arrive afterwards.
+                let seconds = player.currentTime().seconds
+                if !scrubbing, seconds.isFinite, abs(seconds - cur) >= 0.2 { cur = seconds }
                 if let d = player.currentItem?.duration.seconds, d.isFinite, d != dur { dur = d }
             }
         }
@@ -194,11 +213,12 @@ struct MediaPlayer: View {
             .frame(maxHeight: .infinity, alignment: .center)
             .contentShape(Rectangle())
             .gesture(DragGesture(minimumDistance: 0).onChanged { v in
-                guard g.size.width > 0 else { return }
+                guard observer != nil, dur > 0, g.size.width > 0 else { return }
                 scrubbing = true
                 let f = max(0, min(1, v.location.x / g.size.width))
                 cur = f * dur
             }.onEnded { _ in
+                guard scrubbing, observer != nil else { return }
                 player.seek(to: CMTime(seconds: cur, preferredTimescale: 600))
                 scrubbing = false
             })
@@ -207,6 +227,7 @@ struct MediaPlayer: View {
     }
 
     private func toggle() {
+        guard observer != nil else { return }
         if playing { player.pause() } else {
             if dur > 0, cur >= dur - 0.05 { player.seek(to: .zero); cur = 0 }
             player.play()

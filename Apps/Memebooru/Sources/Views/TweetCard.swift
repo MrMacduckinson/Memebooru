@@ -292,7 +292,7 @@ struct TweetMediaTile: View {
             if live {
                 switch media.kind {
                 case .gif:
-                    if media.url.pathExtension.lowercased() == "gif" { AnimatedGif(url: media.url) } else { LoopingVideo(url: media.url) }
+                    if media.url.pathExtension.lowercased() == "gif" { AnimatedGif(url: media.url) } else { LoopingVideo(url: media.url).id(media.url) }
                 case .video:
                     MediaPlayer(url: media.url, autoplay: true, startMuted: true).id(media.url)
                 case .photo:
@@ -330,14 +330,18 @@ struct TweetMediaTile: View {
 
 /// x.com "GIF": a silent MP4 that loops on its own, no controls.
 struct LoopingVideo: View {
+    @Environment(\.isEnabled) private var enabled
     let url: URL
     @State private var player: AVQueuePlayer?
     @State private var looper: AVPlayerLooper?
 
     var body: some View {
         ZStack { if let player { BarePlayerView(player: player, fill: true).allowsHitTesting(false) } }
-            .onAppear {
-                guard player == nil, FileManager.default.fileExists(atPath: url.path) else { player?.play(); return }
+            .task(id: enabled) {
+                guard !Task.isCancelled else { return }
+                guard enabled else { player?.pause(); return }
+                if let player { player.play(); return }
+                guard FileManager.default.fileExists(atPath: url.path) else { return }
                 let p = AVQueuePlayer()
                 p.isMuted = true
                 looper = AVPlayerLooper(player: p, templateItem: AVPlayerItem(url: url))

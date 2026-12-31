@@ -17,7 +17,7 @@ struct RootView: View {
             let layout = ArchiveLayout(width: window.size.width)
             let edge = max(0, (layout.width - 1920) / 2)
             VStack(spacing: 0) {
-                Header { withAnimation(.easeOut(duration: 0.2)) { drawerOpen.toggle() } }
+                Header(availableHeight: window.size.height) { withAnimation(.easeOut(duration: 0.2)) { drawerOpen.toggle() } }
                     .zIndex(3)
                 if let b = library.busy { ProgressBar(label: b).zIndex(2) }
                 if let label = library.lastUndoLabel { UndoBar(label: label).zIndex(2) }
@@ -110,6 +110,7 @@ struct RootView: View {
 struct Header: View {
     @Environment(Library.self) private var library
     @Environment(\.archiveLayout) private var layout
+    let availableHeight: CGFloat
     let onMenu: () -> Void
 
     var body: some View {
@@ -126,7 +127,7 @@ struct Header: View {
                 }
                 brand
                 if !layout.compact {
-                    SearchBox().frame(width: layout.searchWidth).zIndex(2)
+                    SearchBox(availableHeight: availableHeight).frame(width: layout.searchWidth).zIndex(2)
                 }
                 Spacer(minLength: 0)
                 if !layout.drawer {
@@ -155,7 +156,7 @@ struct Header: View {
             .frame(height: Theme.headerHeight)
             .zIndex(1)
             if layout.compact {
-                SearchBox().padding(.horizontal, layout.gutter).padding(.bottom, Space.s)
+                SearchBox(availableHeight: availableHeight).padding(.horizontal, layout.gutter).padding(.bottom, Space.s)
             }
         }
         .frame(maxWidth: 1920)
@@ -269,6 +270,8 @@ struct HeaderMenuRow: View {
     var symbol: String? = nil
     var danger = false
     var trailing: String? = nil
+    var highlighted = false
+    var height = Space.control
     let action: () -> Void
     @State private var hover = false
     var body: some View {
@@ -279,9 +282,9 @@ struct HeaderMenuRow: View {
                 Spacer(minLength: Space.s)
                 if let trailing { Text(trailing).zfont(11).foregroundStyle(Theme.headerMuted) }
             }
-            .foregroundStyle(hover ? .white : (danger ? Color(hex: 0xF0A08F) : Theme.headerText))
-            .padding(.horizontal, Space.m).frame(minHeight: Space.control)
-            .background(hover ? LinearGradient(colors: [Color(hex: 0x518FA1), Color(hex: 0x39798D)], startPoint: .top, endPoint: .bottom) : nil)
+            .foregroundStyle(hover || highlighted ? .white : (danger ? Color(hex: 0xF0A08F) : Theme.headerText))
+            .padding(.horizontal, Space.m).frame(minHeight: height)
+            .background(hover || highlighted ? LinearGradient(colors: [Color(hex: 0x518FA1), Color(hex: 0x39798D)], startPoint: .top, endPoint: .bottom) : nil)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain).linkPointer()
@@ -355,7 +358,7 @@ struct BrowseSidebar: View {
         }
     }
 
-    private func tagList(_ popular: [TagRowModel]) -> some View {
+    private func tagList(_ popular: [TagIndexEntry]) -> some View {
         let term = tagFilter.trimmingCharacters(in: .whitespaces)
         let matches = term.isEmpty ? popular : popular.filter { $0.tag.name.localizedCaseInsensitiveContains(term) }
         let visible = term.isEmpty && !expanded ? matches.prefix(14) : matches[...]
@@ -587,6 +590,10 @@ struct AddMenu: View {
 
 /// The header search pill: sunken field + "Search" button, tag suggestions in a dark dropdown.
 struct SearchBox: View {
+    let availableHeight: CGFloat
+    @State private var selection: TextSelection?
+    @State private var highlighted: String?
+
     @Environment(Library.self) private var library
     @Environment(\.archiveLayout) private var layout
     @Environment(\.zoom) private var zoom
@@ -596,22 +603,41 @@ struct SearchBox: View {
     var body: some View {
         @Bindable var lib = library
         let border = RoundedRectangle(cornerRadius: Theme.cardRadius)
+        let choices = suggestions
         let shortPrompt = (layout.compact ? layout.width - 2 * layout.gutter : layout.searchWidth) < 225 * zoom
         HStack(spacing: 0) {
-            TextField("", text: $lib.typedQuery, prompt: Text(shortPrompt ? "Tags" : "tags, \"text\", -exclude").foregroundStyle(Color(hex: 0x374B40)))
+            TextField("", text: $lib.typedQuery, selection: $selection, prompt: Text(shortPrompt ? "Tags" : "tags, \"text\", -exclude").foregroundStyle(Color(hex: 0x374B40)))
                 .focusedValue(\.editingText, true)
                 .textFieldStyle(.plain).zfont(layout.compact ? 14 : 12).foregroundStyle(Color(hex: 0x263D33)).focused($focused)
                 .accessibilityLabel("Search posts").accessibilityIdentifier("searchField")
-                .onSubmit { library.go(.gallery); focused = false }
-                .onChange(of: library.wantSearchFocus) { _, v in if v { focused = true; library.wantSearchFocus = false } }
+                .autocorrectionDisabled()
+                #if os(iOS)
+                .textInputAutocapitalization(.never)
+                .submitLabel(.search)
+                #endif
+                .onKeyPress(.downArrow) { move(1, in: choices) }
+                .onKeyPress(.upArrow) { move(-1, in: choices) }
+                .onKeyPress(.return) {
+                    guard let choice = choices.first(where: { $0.text == highlighted }) else { return .ignored }
+                    complete(choice)
+                    return .handled
+                }
+                .onKeyPress(.escape) { focused = false; return .handled }
+                .onSubmit { if library.submitSearch() { focused = false } }
+                .onChange(of: selection) { highlighted = nil }
+                .onChange(of: library.query) { highlighted = nil }
+                .onChange(of: focused) { highlighted = nil }
+                .onChange(of: library.section) { if library.section != .gallery { focused = false } }
+                .onChange(of: library.detailStack.isEmpty) { if !library.detailStack.isEmpty { focused = false } }
+                .onChange(of: library.wantSearchFocus, initial: true) { _, v in if v { focused = true; library.wantSearchFocus = false } }
                 .padding(.horizontal, Space.s)
             if !library.query.isEmpty {
-                Button { library.typedQuery = "" } label: {
+                Button { library.search(tag: "") } label: {
                     Image(systemName: "xmark.circle.fill").font(.system(size: 12)).foregroundStyle(Theme.muted)
                         .frame(width: 28, height: 30).contentShape(Rectangle())
                 }.buttonStyle(.plain).linkPointer().accessibilityLabel("Clear search")
             }
-            Button { library.go(.gallery); focused = false } label: {
+            Button { if library.submitSearch() { focused = false } } label: {
                 Text("Search").zfont(12, .bold).foregroundStyle(hover ? Theme.headerHover : Theme.headerAccent)
                     .shadow(color: Theme.headerLine, radius: 0, y: 1)
                     .padding(.horizontal, Space.m).frame(minWidth: 80, maxHeight: .infinity)
@@ -634,36 +660,62 @@ struct SearchBox: View {
         .overlay { if focused { border.stroke(Theme.headerAccent, lineWidth: 1) } }
         .shadow(color: Theme.border, radius: 0, y: 1)
         .overlay(alignment: .topLeading) {
-            if focused, !suggestions.isEmpty {
-                HeaderMenuPanel {
-                    ForEach(suggestions, id: \.text) { s in
-                        HeaderMenuRow(title: s.isAlias ? "\(s.text) → \(s.tag.name)" : s.text,
-                                      symbol: s.tag.kind == .meta ? "tag.fill" : "tag",
-                                      trailing: "\(s.usage)") { complete(with: s) }
-                    }
-                }
-                .offset(y: 40).zIndex(10)
+            if !choices.isEmpty {
+                menu(choices).offset(y: 40).zIndex(10)
             }
         }
     }
 
-    private var lastToken: (prefix: String, negated: Bool) {
-        let last = library.query.split(separator: " ", omittingEmptySubsequences: false).last.map(String.init) ?? ""
-        return last.hasPrefix("-") ? (String(last.dropFirst()), true) : (last, false)
+    private var completion: Query.Completion? {
+        let line = library.query
+        guard let selection else { return Query.completion(in: line, at: line.endIndex) }
+        guard case let .selection(range) = selection.indices, range.isEmpty else { return nil }
+        return Query.completion(in: line, at: range.lowerBound)
     }
 
     private var suggestions: [TagSuggestion] {
-        let t = lastToken
-        guard !t.prefix.isEmpty, !t.prefix.contains("\"") else { return [] }
-        return library.suggestions(for: t.prefix).filter { $0.text != t.prefix }
+        guard focused, let completion else { return [] }
+        return library.suggestions(for: completion.prefix)
     }
 
-    private func complete(with s: TagSuggestion) {
-        var parts = library.query.split(separator: " ", omittingEmptySubsequences: false).map(String.init)
-        let neg = lastToken.negated
-        if parts.isEmpty { parts = [""] }
-        parts[parts.count - 1] = (neg ? "-" : "") + s.text
-        library.typedQuery = parts.joined(separator: " ") + " "
+    private func complete(_ choice: TagSuggestion) {
+        guard let edit = completion?.replacing(with: choice.text) else { return }
+        library.typedQuery = edit.line
+        guard library.query == edit.line else { return }
+        selection = TextSelection(insertionPoint: edit.caret)
+        highlighted = nil
+        focused = true
+    }
+
+    private func move(_ step: Int, in choices: [TagSuggestion]) -> KeyPress.Result {
+        guard !choices.isEmpty else { return .ignored }
+        let current = choices.firstIndex { $0.text == highlighted } ?? (step > 0 ? -1 : 0)
+        highlighted = choices[(current + step + choices.count) % choices.count].text
+        return .handled
+    }
+
+    private func menu(_ choices: [TagSuggestion]) -> some View {
+        let row: CGFloat = layout.compact ? 44 : Space.control
+        let space = availableHeight - Theme.headerHeight - (layout.compact ? 40 : 0) - Space.l
+        return HeaderMenuPanel {
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(spacing: 0) {
+                        ForEach(choices, id: \.text) { s in
+                            HeaderMenuRow(title: s.isAlias ? "\(s.text) → \(s.tag.name)" : s.text,
+                                          symbol: s.tag.kind == .meta ? "tag.fill" : "tag",
+                                          trailing: "\(s.usage)", highlighted: highlighted == s.text, height: row) { complete(s) }
+                                .accessibilityIdentifier("suggestion.\(s.text)")
+                                .accessibilityAddTraits(highlighted == s.text ? .isSelected : [])
+                        }
+                    }
+                }
+                .frame(height: min(row * CGFloat(min(choices.count, 7)), max(row, space)))
+                .scrollBounceBehavior(.basedOnSize)
+                .onChange(of: highlighted) { if let highlighted { proxy.scrollTo(highlighted) } }
+                .onChange(of: choices) { if let first = choices.first { proxy.scrollTo(first.text, anchor: .top) } }
+            }
+        }
     }
 }
 

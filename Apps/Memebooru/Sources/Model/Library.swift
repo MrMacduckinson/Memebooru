@@ -185,6 +185,9 @@ final class Library {
     var query = "" { didSet { if query != oldValue { scheduleSearch() } } }
     private(set) var results: [Meme] = []
     private(set) var nextCursor: MemeCursor?
+    private(set) var resultCount = 0
+    private(set) var memeCount = 0
+    var searchPending: Bool { searchTask != nil }
     private var searchTask: Task<Void, Never>?
 
     // staging / dedup
@@ -223,7 +226,8 @@ final class Library {
     /// Pictures added through "Add › Combined picture…" go straight into the combined-picture editor.
     var presentCombineImporter = false
     private(set) var duplicateClusters: [DuplicateCluster] = []
-    private(set) var tags: [TagRowModel] = []
+    private(set) var tags: [TagIndexEntry] = []
+    private var suggestionsByUsage: [TagSuggestion] = []
     var busy: String?                       // progress label
     private(set) var busyProgress = 0       // items done so far (for live count)
     private(set) var busyCancellable = false
@@ -336,6 +340,7 @@ final class Library {
             stagingEditor = nil
             stagedItems = []
             results = []
+            resultCount = 0
             nextCursor = nil
             duplicateClusters = []
             containments = []
@@ -386,7 +391,7 @@ final class Library {
             Task.detached {
                 let meme = try? staging.commit(item.id, convert: true, keepOriginal: true)
                 await MainActor.run {
-                    self.reloadStaging(); self.runSearch(reset: true); self.reloadTags()
+                    self.reloadAll()
                     if let meme { self.openDetailReplacing(meme.id) }
                 }
             }
@@ -420,42 +425,55 @@ final class Library {
     }
 
     func reloadAll() {
-        runSearch(reset: true)
+        reloadPosts()
         reloadStaging()
+    }
+
+    private func reloadPosts() {
+        runSearch(reset: true)
         reloadTags()
     }
 
     var name: String { collection?.name ?? "Memebooru" }
-    var memeCount: Int { (try? collection?.memes.count()) ?? 0 }
 
     // MARK: - Search
 
     private func scheduleSearch() {
+        selection = nil
         nextCursor = nil  // The old grid may still trigger onAppear during the debounce.
         searchTask?.cancel()
         searchTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(150))
             guard !Task.isCancelled, let self else { return }
-            self.searchTask = nil
             self.runSearch(reset: true)
         }
     }
 
-    func runSearch(reset: Bool, preservingDepth: Bool = false) {
-        guard let c = collection, reset || nextCursor != nil else { return }
+    func runSearch(reset: Bool) {
+        // Refresh the loaded pages on edits and foregrounding. Only a new query starts over.
+        let limit = reset && !searchPending ? max(80, results.count) : 80
         if reset { searchTask?.cancel(); searchTask = nil }
-        let keepDepth = reset && (preservingDepth || !detailStack.isEmpty)
+        guard let c = collection, reset || nextCursor != nil else { return }
         do {
-            let page = try c.search.search(query, limit: keepDepth ? max(80, results.count) : 80,
-                                           after: reset ? nil : nextCursor)
-            results = reset ? page.memes : results + page.memes
+            let parsed = Query.parse(query)
+            let page = try c.search.search(parsed, limit: limit, after: reset ? nil : nextCursor)
+            let matches = reset ? page.memes : results + page.memes
+            if page.next == nil { resultCount = matches.count }
+            else if reset { resultCount = try c.search.count(parsed) }
+            results = matches
             nextCursor = page.next
             if reset, let id = detailStack.last?.id { loadMoreIfNeeded(currentID: id) }
-        } catch { errorMessage = "\(error)" }
+        } catch {
+            if reset { results = []; nextCursor = nil; resultCount = 0 }
+            errorMessage = "\(error)"
+        }
     }
 
-    func refreshSearchAfterEdit() {
-        if !query.isEmpty { runSearch(reset: true, preservingDepth: true) }
+    @discardableResult
+    func submitSearch() -> Bool {
+        guard go(.gallery) else { return false }
+        if searchPending { runSearch(reset: true) }
+        return true
     }
 
     func loadMoreIfNeeded(currentID: MemeID) {
@@ -466,6 +484,7 @@ final class Library {
     /// Tap on a tag anywhere → gallery filtered by that tag.
     func search(tag name: String) {
         typedQuery = name
+        if query == name, searchPending { runSearch(reset: true) }
     }
 
     /// Search box binding: typing shows results immediately, wherever you were.
@@ -511,16 +530,18 @@ final class Library {
         guard let c = collection else { return false }
         do {
             let (post, tags) = try editor.write(to: c)
-            if tags != editor.tags { reloadTags() }
+            let tagsChanged = tags != editor.tags
             editor.refresh(post, tags: tags)
-            refreshResult(post.id)
-            refreshSearchAfterEdit()
+            if tagsChanged { reloadPosts() }
+            else { refreshResult(post.id) }
             return true
         } catch { errorMessage = "\(error)"; return false }
     }
 
     func suggestions(for prefix: String) -> [TagSuggestion] {
-        (try? collection?.tags.suggest(prefix: prefix, limit: 12)) ?? []
+        let key = prefix.lowercased()
+        guard !key.isEmpty else { return [] }
+        return Array(suggestionsByUsage.lazy.filter { $0.text != key && $0.text.hasPrefix(key) }.prefix(12))
     }
 
     // MARK: - Meme access
@@ -621,7 +642,6 @@ final class Library {
             try collection.memes.update(meme)
             refreshOpenMedia(meme.id)
             refreshResult(meme.id)
-            refreshSearchAfterEdit()
             return true
         } catch { errorMessage = "\(error)"; return false }
     }
@@ -633,8 +653,7 @@ final class Library {
             if let editor = detailStack.last, editor.id == id {
                 editor.refresh(editor.saved, tags: try c.memes.tags(of: id))
             }
-            reloadTags()
-            refreshSearchAfterEdit()
+            reloadPosts()
         } catch { errorMessage = "\(error)" }
     }
 
@@ -647,7 +666,7 @@ final class Library {
         guard let collection, savePost() else { return false }
         do {
             let summary = try collection.deleteMeme(id)
-            results.removeAll { $0.id == id }
+            reloadPosts()
             if selection == id { selection = nil }
             showUndo(summary)
             return true
@@ -694,7 +713,7 @@ final class Library {
                 self.busy = nil
                 if case .failure(let e) = result { self.errorMessage = "\(e)" }
                 self.threadVersion += 1
-                self.runSearch(reset: true)
+                self.reloadPosts()
             }
         }
     }
@@ -720,6 +739,7 @@ final class Library {
     }
 
     private func refreshResult(_ id: MemeID) {
+        if !query.isEmpty { runSearch(reset: true); return }
         if let i = results.firstIndex(where: { $0.id == id }), let m = meme(id) { results[i] = m }
     }
 
@@ -813,7 +833,7 @@ final class Library {
 
     func postPosition(_ id: MemeID) -> String? {
         guard let index = results.firstIndex(where: { $0.id == id }) else { return nil }
-        return "\(index + 1) of \(results.count)\(nextCursor == nil ? "" : "+")"
+        return "\(index + 1) of \(resultCount)"
     }
 
     /// Open a post's detail view on top of the current one (or the gallery).
@@ -824,6 +844,7 @@ final class Library {
             let editor = PostEditor(post, tags: try c.memes.tags(of: id))
             stopAudioPreview()
             if replacing, !detailStack.isEmpty { detailStack.removeLast() }
+            if detailStack.isEmpty, section == .gallery { selection = id }
             detailStack.append(editor)
             loadMoreIfNeeded(currentID: id)
         } catch { errorMessage = "\(error)" }
@@ -1160,7 +1181,7 @@ final class Library {
             committing.remove(item.id)
             if item.willConvert { busy = nil }
             if case .failure(let e) = result { errorMessage = "\(e)" }
-            reloadStaging(); runSearch(reset: true); reloadTags()
+            reloadAll()
         }
     }
 
@@ -1462,7 +1483,7 @@ final class Library {
                 [$0.container.id, $0.contained.id] == ids || gone.contains($0.container.id) || gone.contains($0.contained.id)
             }
             if let summary {
-                results.removeAll { gone.contains($0.id) }
+                if !gone.isEmpty { reloadPosts() }
                 if let selection, gone.contains(selection) { self.selection = nil }
                 showUndo(summary)
             }
@@ -1513,36 +1534,31 @@ final class Library {
 
     /// Reload the tag index into the model. Called on collection open and after any tag mutation,
     /// so views read `library.tags` directly and never flash a stale/empty count.
-    func reloadTags() {
-        guard let c = collection else { tags = []; return }
-        tags = (try? c.tags.all().map {
-            TagRowModel(tag: $0,
-                        usage: (try? c.tags.usage(of: $0)) ?? 0,
-                        usageAll: (try? c.tags.rawUsage(of: $0)) ?? 0,
-                        aliases: (try? c.tags.aliases(of: $0)) ?? [])
-        }) ?? []
+    private func reloadTags() {
+        do {
+            tags = try collection?.tags.index() ?? []
+            // Reply and quote context lives inside its parent, outside the default gallery.
+            memeCount = query.isEmpty ? resultCount : try collection?.search.count(Query()) ?? 0
+        } catch {
+            tags = []; memeCount = 0
+            errorMessage = "\(error)"
+        }
+        suggestionsByUsage = tags.filter { $0.usage > 0 }.flatMap(\.suggestions).sorted {
+            $0.usage == $1.usage ? $0.text < $1.text : $0.usage > $1.usage
+        }
     }
 
     func addAlias(_ alias: String, to tag: Tag) {
-        do { try collection?.tags.addAlias(alias, to: tag); reloadTags() } catch { errorMessage = "\(error)" }
+        do { try collection?.tags.addAlias(alias, to: tag); reloadPosts() } catch { errorMessage = "\(error)" }
     }
 
     func removeAlias(_ alias: String) {
-        do { try collection?.tags.removeAlias(alias); reloadTags() } catch { errorMessage = "\(error)" }
+        do { try collection?.tags.removeAlias(alias); reloadPosts() } catch { errorMessage = "\(error)" }
     }
 
     func merge(_ source: Tag, into target: Tag) {
-        do { try collection?.tags.merge(source, into: target); reloadTags() } catch { errorMessage = "\(error)" }
+        do { try collection?.tags.merge(source, into: target); reloadPosts() } catch { errorMessage = "\(error)" }
     }
-}
-
-/// One row of the tag index: tag + usage count + aliases. Lives in the model so the Tags page
-/// renders from already-loaded data (no load-on-appear flash).
-struct TagRowModel: Identifiable {
-    let tag: Tag; let usage: Int; let usageAll: Int; let aliases: [String]
-    var id: Int64 { tag.id }
-    /// A tag only present on soft-deleted memes.
-    var isDead: Bool { usage == 0 && usageAll > 0 }
 }
 
 /// A detected crop: `container` (the larger image) holds `contained` (the crop) as a sub-region.

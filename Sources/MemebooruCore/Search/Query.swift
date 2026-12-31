@@ -21,33 +21,63 @@ public struct Query: Equatable, Sendable {
         // SQLite reads bound text up to a NUL: one inside a term would cut its FTS quoting short.
         let line = line.replacingOccurrences(of: "\0", with: " ")
         var q = Query()
-        var i = line.startIndex
-        func skipSpaces() { while i < line.endIndex, line[i].isWhitespace { i = line.index(after: i) } }
-        while true {
-            skipSpaces()
-            guard i < line.endIndex else { break }
-            var negate = false
-            if line[i] == "-" {
-                negate = true
-                i = line.index(after: i)
-                guard i < line.endIndex, !line[i].isWhitespace else { continue }
-            }
-            if line[i] == "\"" {
-                i = line.index(after: i)
-                let start = i
-                while i < line.endIndex, line[i] != "\"" { i = line.index(after: i) }
-                let phrase = String(line[start..<i]).trimmingCharacters(in: .whitespaces)
-                if i < line.endIndex { i = line.index(after: i) }
+        scan(line) { token, negate, quoted in
+            if quoted {
+                let phrase = token.trimmingCharacters(in: .whitespaces)
                 if !phrase.isEmpty { q.phrases.append(phrase) }
-                continue
+            } else {
+                let word = token.lowercased()
+                let term: Term = word.contains("*") ? .glob(word) : .tag(word)
+                if negate { q.exclude.append(term) } else { q.include.append(term) }
             }
-            let start = i
-            while i < line.endIndex, !line[i].isWhitespace { i = line.index(after: i) }
-            let word = String(line[start..<i]).lowercased()
-            guard !word.isEmpty else { continue }
-            let term: Term = word.contains("*") ? .glob(word) : .tag(word)
-            if negate { q.exclude.append(term) } else { q.include.append(term) }
         }
         return q
+    }
+
+    /// Keep the minus and everything outside the word under the caret.
+    public struct Completion: Equatable, Sendable {
+        public let prefix: String
+        fileprivate let before: Substring
+        fileprivate let after: Substring
+
+        public func replacing(with name: String) -> (line: String, caret: String.Index) {
+            let left = String(before) + name
+            let line = left + (after.isEmpty ? " " : String(after))
+            let rest = line.dropFirst(left.count).drop(while: { $0.isWhitespace || $0 == "\0" })
+            return (line, rest.startIndex)
+        }
+    }
+
+    public static func completion(in line: String, at caret: String.Index) -> Completion? {
+        guard caret <= line.endIndex, let caret = caret.samePosition(in: line) else { return nil }
+        var result: Completion?
+        scan(line) { token, _, quoted in
+            guard !quoted, token.startIndex < caret, caret <= token.endIndex,
+                  !token.hasPrefix("-"), !token.contains("\""), !token.contains("*") else { return }
+            result = Completion(prefix: token[..<caret].lowercased(),
+                                before: line[..<token.startIndex], after: line[token.endIndex...])
+        }
+        return result
+    }
+
+    private static func scan(_ line: String, visit: (Substring, Bool, Bool) -> Void) {
+        func separator(_ c: Character) -> Bool { c.isWhitespace || c == "\0" }
+        var i = line.startIndex
+        while i < line.endIndex {
+            if separator(line[i]) { i = line.index(after: i); continue }
+            let negate = line[i] == "-"
+            if negate {
+                i = line.index(after: i)
+                guard i < line.endIndex, !separator(line[i]) else { continue }
+            }
+            let quoted = line[i] == "\""
+            if quoted { i = line.index(after: i) }
+            let start = i
+            while i < line.endIndex, quoted ? line[i] != "\"" : !separator(line[i]) {
+                i = line.index(after: i)
+            }
+            visit(line[start..<i], negate, quoted)
+            if quoted, i < line.endIndex { i = line.index(after: i) }
+        }
     }
 }

@@ -35,7 +35,7 @@ struct MemebooruApp: App {
                     if phase == .background { library.savePendingChanges() }
                     #endif
                     // Share Extension may have staged items while we were in the background.
-                    if phase == .active { library.reloadStaging(); library.runSearch(reset: true) }
+                    if phase == .active { library.reloadAll() }
                 }
         }
         #if os(macOS)

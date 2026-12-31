@@ -10,13 +10,13 @@ struct TagsView: View {
     @State private var includeDeleted = false
     @State private var aliasInput: [Int64: String] = [:]
 
-    private var visible: [TagRowModel] {
+    private var visible: [TagIndexEntry] {
         library.tags
             .filter { includeDeleted || !$0.isDead }   // hide tags used only by deleted memes unless asked
             .filter { filter.isEmpty || $0.tag.name.contains(filter) || $0.aliases.contains { $0.contains(filter) } }
             .sorted { (count($0), $1.tag.name) > (count($1), $0.tag.name) }
     }
-    private func count(_ r: TagRowModel) -> Int { includeDeleted ? r.usageAll : r.usage }
+    private func count(_ r: TagIndexEntry) -> Int { includeDeleted ? r.usageAll : r.usage }
 
     var body: some View {
         PageColumn {
@@ -65,7 +65,7 @@ struct TagsView: View {
 
     private func head(_ t: String) -> some View { Text(t).zfont(11, .bold).foregroundStyle(Theme.muted) }
 
-    private func aliases(_ r: TagRowModel) -> some View {
+    private func aliases(_ r: TagIndexEntry) -> some View {
         FlowLayout(spacing: Space.s) {
             ForEach(r.aliases, id: \.self) { a in
                 HStack(spacing: Space.xs) {

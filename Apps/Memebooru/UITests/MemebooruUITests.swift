@@ -451,7 +451,12 @@ final class MemebooruUITests: XCTestCase {
         wait("three posts") { postCells.count == 3 }
 
         let search = el("searchField")
-        type("froggy\r", into: search)
+        type("fro", into: search)
+        wait("tag suggestion") { el("suggestion.froggy").exists }
+        app.typeKey(.downArrow, modifierFlags: [])
+        app.typeKey(.return, modifierFlags: [])
+        wait("completed tag") { (search.value as? String) == "froggy " }
+        app.typeKey(.return, modifierFlags: [])
         waitText("pageTitle", "Search")
         wait("one result") { postCells.count == 1 }
         XCTAssertEqual(postCells.firstMatch.label, "froggy")          // a post's title is its tags

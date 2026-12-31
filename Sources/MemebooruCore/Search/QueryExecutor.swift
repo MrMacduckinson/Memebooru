@@ -18,6 +18,28 @@ public final class QueryExecutor: @unchecked Sendable {
 
     public func search(_ q: Query, limit: Int = 60, after cursor: MemeCursor? = nil) throws -> SearchPage {
         guard limit > 0 else { return SearchPage(memes: [], next: nil) }
+        var filter = try predicate(q, after: cursor)
+        filter.params.append(limit == .max ? limit : limit + 1)
+        let sql = """
+        SELECT m.id, m.kind, m.presentation, m.created_at, m.updated_at, m.text_exact, m.text_verbatim, m.context, m.payload, m.deleted_at
+          FROM meme m WHERE \(filter.sql)
+         ORDER BY m.created_at DESC, m.id DESC LIMIT ?
+        """
+        var rows = try db.query(sql, filter.params, MemeStore.meme)
+        var next: MemeCursor? = nil
+        if rows.count > limit {
+            rows.removeLast()
+            if let last = rows.last { next = MemeCursor(createdAt: last.createdAt, id: last.id) }
+        }
+        return SearchPage(memes: rows, next: next)
+    }
+
+    public func count(_ q: Query) throws -> Int {
+        let filter = try predicate(q)
+        return Int(try db.scalarInt("SELECT COUNT(*) FROM meme m WHERE \(filter.sql)", filter.params))
+    }
+
+    private func predicate(_ q: Query, after cursor: MemeCursor? = nil) throws -> (sql: String, params: [SQLBindable]) {
         var wheres: [String] = ["m.deleted_at IS NULL"]
         var params: [SQLBindable] = []
         var ftsWords: [String] = q.phrases.map { "\"\(Self.escapeFTS($0))\"" }
@@ -75,24 +97,7 @@ public final class QueryExecutor: @unchecked Sendable {
             wheres.append("(m.created_at < ? OR (m.created_at = ? AND m.id < ?))")
             params.append(c.createdAt); params.append(c.createdAt); params.append(c.id.rawValue)
         }
-        params.append(limit == .max ? limit : limit + 1)
-        let sql = """
-        SELECT m.id, m.kind, m.presentation, m.created_at, m.updated_at, m.text_exact, m.text_verbatim, m.context, m.payload, m.deleted_at
-          FROM meme m WHERE \(wheres.joined(separator: " AND "))
-         ORDER BY m.created_at DESC, m.id DESC LIMIT ?
-        """
-        var rows = try db.query(sql, params, MemeStore.meme)
-        var next: MemeCursor? = nil
-        if rows.count > limit {
-            rows.removeLast()
-            if let last = rows.last { next = MemeCursor(createdAt: last.createdAt, id: last.id) }
-        }
-        return SearchPage(memes: rows, next: next)
-    }
-
-    public func count(_ q: Query) throws -> Int {
-        // Cheap path: reuse search with a huge limit only for small collections; else count via SQL later.
-        try search(q, limit: 1_000_000).memes.count
+        return (wheres.joined(separator: " AND "), params)
     }
 
     private static let globTagIDs =

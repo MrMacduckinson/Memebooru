@@ -1,5 +1,18 @@
 import Foundation
 
+public struct TagIndexEntry: Identifiable, Equatable, Sendable {
+    public let tag: Tag
+    public let usage: Int
+    public let usageAll: Int
+    public let aliases: [String]
+    public var id: Int64 { tag.id }
+    public var suggestions: [TagSuggestion] {
+        ([tag.name] + aliases).map { TagSuggestion(text: $0, tag: tag, isAlias: $0 != tag.name, usage: usage) }
+    }
+    /// Only present on soft-deleted memes.
+    public var isDead: Bool { usage == 0 && usageAll > 0 }
+}
+
 /// Tags + aliases. Every lookup accepts either a canonical name or an alias.
 public final class TagRegistry: @unchecked Sendable {
     private let db: Database
@@ -35,6 +48,28 @@ public final class TagRegistry: @unchecked Sendable {
 
     public func all() throws -> [Tag] {
         try db.query("SELECT \(Self.cols) FROM tag ORDER BY name", [], Self.tag)
+    }
+
+    /// Aggregate aliases separately so each meme counts once regardless of how many names its tag has.
+    public func index() throws -> [TagIndexEntry] {
+        let decoder = JSONDecoder()
+        return try db.query("""
+            WITH usage AS (
+                SELECT mt.tag_id, count(m.id) AS live, count(*) AS total
+                FROM meme_tag mt LEFT JOIN meme m ON m.id = mt.meme_id AND m.deleted_at IS NULL
+                GROUP BY mt.tag_id
+            ), aliases AS (
+                SELECT tag_id, json_group_array(name) AS names
+                FROM (SELECT tag_id, name FROM tag_alias ORDER BY tag_id, name) GROUP BY tag_id
+            )
+            SELECT t.id, t.name, t.kind, t.created_at, coalesce(u.live, 0) AS live,
+                   coalesce(u.total, 0) AS total, a.names
+            FROM tag t LEFT JOIN usage u ON u.tag_id = t.id LEFT JOIN aliases a ON a.tag_id = t.id
+            ORDER BY t.name
+            """) { row in
+            let aliases = try row.optString("names").map { try decoder.decode([String].self, from: Data($0.utf8)) } ?? []
+            return TagIndexEntry(tag: Self.tag(row), usage: row.int("live"), usageAll: row.int("total"), aliases: aliases)
+        }
     }
 
     public func usage(of tag: Tag) throws -> Int {

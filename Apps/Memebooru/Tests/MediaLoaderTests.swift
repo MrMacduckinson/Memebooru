@@ -128,6 +128,39 @@ private final class Counter: @unchecked Sendable {
         window.orderBack(nil)
         try await f.eventually("the viewer to fetch its own poster") { f.library.loader.firstFrame("cold") != nil }
     }
+
+    @Test func coveredPlayerPausesAndOnlyTheVisibleClipResumes() async throws {
+        let f = try AppFixture(); defer { f.tearDown() }
+        let first = f.dir.appendingPathComponent("first.mp4"), next = f.dir.appendingPathComponent("next.mp4")
+        try await Self.writeTestVideo(to: first)
+        try FileManager.default.copyItem(at: first, to: next)
+        let window = NSWindow(contentRect: NSRect(x: -3000, y: 0, width: 320, height: 240),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        defer { window.orderOut(nil); window.contentView = nil }
+        let card = { (url: URL, covered: Bool) in
+            MediaPlayer(url: url, autoplay: true).disabled(covered).environment(f.library)
+        }
+        let host = NSHostingView(rootView: card(first, false))
+        window.contentView = host
+        window.orderBack(nil)
+        func player(in view: NSView) -> AVPlayer? {
+            if let player = (view.layer as? AVPlayerLayer)?.player { return player }
+            for child in view.subviews { if let p = player(in: child) { return p } }
+            return nil
+        }
+        try await f.eventually("first clip to play") { player(in: host)?.rate == 1 }
+        let original = try #require(player(in: host))
+        host.rootView = card(first, true)  // DetailNavigator leaves the previous card mounted.
+        try await f.eventually("covered clip to pause") { original.rate == 0 }
+        host.rootView = card(first, false)
+        try await f.eventually("the same player to resume") { original.rate == 1 }
+        host.rootView = card(next, false)
+        try await f.eventually("only the next clip to play") {
+            guard let active = player(in: host), active !== original else { return false }
+            let url = (active.currentItem?.asset as? AVURLAsset)?.url
+            return original.rate == 0 && active.rate == 1 && url?.lastPathComponent == next.lastPathComponent
+        }
+    }
     #endif
 
     @MainActor @Test func missingPreviewCanBeRetried() async throws {

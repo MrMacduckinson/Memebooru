@@ -185,6 +185,28 @@ import Testing
         #expect(try c.tags.get(name: "b")?.kind == .normal)
     }
 
+    @Test func indexMatchesIndividualLookups() throws {
+        let t = try TempCollection(), c = t.collection
+        #expect(try c.tags.index().isEmpty)
+        let shared = try c.tags.create("shared", kind: .meta)
+        for alias in ["z", "a,b", "c\\d"] { try c.tags.addAlias(alias, to: shared) }
+        try c.tags.create("unused", kind: .normal)
+        let removed = Meme(kind: .image)
+        try c.memes.insert(removed, tags: ["shared", "only_deleted"])
+        try c.memes.insert(Meme(kind: .text), tags: ["z", "live"])
+        try c.memes.delete(removed.id)
+
+        let rows = try c.tags.index()
+        #expect(try rows.map(\.tag) == c.tags.all())
+        #expect(rows.filter(\.isDead).map(\.tag.name) == ["only_deleted"])
+        for row in rows {
+            #expect(row.id == row.tag.id)
+            #expect(try row.usage == c.tags.usage(of: row.tag))
+            #expect(try row.usageAll == c.tags.rawUsage(of: row.tag))
+            #expect(try row.aliases == c.tags.aliases(of: row.tag))
+        }
+    }
+
     @Test func usageCountsIgnoreDeletedMemesButRawUsageDoesNot() throws {
         let t = try TempCollection()
         let c = t.collection
