@@ -163,18 +163,28 @@ public final class SocketTransport: PeerTransport, @unchecked Sendable {
 /// Accepts TCP connections on a port (IPv6 dual-stack, so IPv4 clients work too) and hands each one
 /// to `onConnection` on its own task.
 public final class SocketListener: @unchecked Sendable {
-    private var fd: Int32 = -1
     private let lock = NSLock()
-    private var running = false
-    public private(set) var port: UInt16 = 0
+    private var source: DispatchSourceRead?
+    private let closed = DispatchGroup()
+    private var boundPort: UInt16 = 0
+    /// Last bound port, retained after shutdown for reports.
+    public var port: UInt16 { lock.withLock { boundPort } }
 
     public init() {}
+    deinit { stop() }
 
-    public func start(port: UInt16, onConnection: @escaping @Sendable (SocketTransport) async -> Void) throws {
+    public func start(port: UInt16, loopbackOnly: Bool = false,
+                      onConnection: @escaping @Sendable (SocketTransport) async -> Void) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard source == nil else { throw SocketError(message: "listener already running") }
         let fd = socket(AF_INET6, sockStream, 0)
         guard fd >= 0 else { throw SocketError("socket") }
+        defer { if source == nil { _ = Glue.close(fd) } }
         var one: Int32 = 1, zero: Int32 = 0
-        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
+        if !loopbackOnly {
+            setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
+        }
         setsockopt(fd, Int32(IPPROTO_IPV6), IPV6_V6ONLY, &zero, socklen_t(MemoryLayout<Int32>.size))
 
         var addr = sockaddr_in6()
@@ -183,40 +193,54 @@ public final class SocketListener: @unchecked Sendable {
         #endif
         addr.sin6_family = sa_family_t(AF_INET6)
         addr.sin6_port = port.bigEndian
-        addr.sin6_addr = in6addr_any
+        if loopbackOnly {
+            guard inet_pton(AF_INET6, "::ffff:127.0.0.1", &addr.sin6_addr) == 1 else {
+                throw SocketError(message: "invalid loopback address")
+            }
+        } else {
+            addr.sin6_addr = in6addr_any
+        }
         let bound = withUnsafePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Glue.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in6>.size)) }
         }
-        guard bound == 0 else { let e = SocketError("bind port \(port)"); _ = Glue.close(fd); throw e }
-        guard listen(fd, 16) == 0 else { let e = SocketError("listen"); _ = Glue.close(fd); throw e }
+        guard bound == 0 else { throw SocketError("bind port \(port)") }
+        guard listen(fd, 16) == 0 else { throw SocketError("listen") }
+        guard fcntl(fd, F_SETFL, O_NONBLOCK) == 0 else { throw SocketError("nonblocking listener") }
 
         var actual = sockaddr_in6(), len = socklen_t(MemoryLayout<sockaddr_in6>.size)
-        _ = withUnsafeMutablePointer(to: &actual) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &len) } }
-        self.port = UInt16(bigEndian: actual.sin6_port)
-        lock.withLock { self.fd = fd; running = true }
+        let rc = withUnsafeMutablePointer(to: &actual) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &len) } }
+        guard rc == 0 else { throw SocketError("getsockname") }
+        boundPort = UInt16(bigEndian: actual.sin6_port)
 
-        let thread = Thread { [weak self] in self?.acceptLoop(fd: fd, onConnection: onConnection) }
-        thread.name = "memebooru.accept"
-        thread.start()
+        let events = DispatchSource.makeReadSource(fileDescriptor: fd, queue: DispatchQueue(label: "memebooru.accept"))
+        events.setEventHandler {
+            var peer = sockaddr_storage(), len = socklen_t(MemoryLayout<sockaddr_storage>.size)
+            let client = withUnsafeMutablePointer(to: &peer) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { accept(fd, $0, &len) } }
+            guard client >= 0 else {
+                if errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK { Thread.sleep(forTimeInterval: 0.1) }
+                return
+            }
+            // Darwin can inherit O_NONBLOCK. The transport uses blocking reads and writes.
+            guard fcntl(client, F_SETFL, 0) == 0 else { _ = Glue.close(client); return }
+            let transport = SocketTransport(fd: client, remoteAddress: Self.describe(&peer))
+            Task.detached { await onConnection(transport) }
+        }
+        closed.enter()
+        events.setCancelHandler { [closed] in
+            _ = Glue.close(fd)
+            closed.leave()
+        }
+        source = events
+        events.activate()
     }
 
     public func stop() {
-        let fd = lock.withLock { () -> Int32 in running = false; return self.fd }
-        if fd >= 0 { _ = shutdown(fd, Int32(SHUT_RDWR)); _ = Glue.close(fd) }
-    }
-
-    private func acceptLoop(fd: Int32, onConnection: @escaping @Sendable (SocketTransport) async -> Void) {
-        while lock.withLock({ running }) {
-            var peer = sockaddr_storage(), len = socklen_t(MemoryLayout<sockaddr_storage>.size)
-            let client = withUnsafeMutablePointer(to: &peer) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { accept(fd, $0, &len) } }
-            if client < 0 {
-                if errno == EINTR { continue }
-                if !lock.withLock({ running }) { return }
-                Thread.sleep(forTimeInterval: 0.1)    // e.g. EMFILE: back off instead of spinning
-                continue
-            }
-            let transport = SocketTransport(fd: client, remoteAddress: Self.describe(&peer))
-            Task.detached { await onConnection(transport) }
+        lock.withLock {
+            guard let source else { return }
+            source.cancel()
+            // Only the cancellation handler may close the descriptor after the last accept.
+            closed.wait()
+            self.source = nil
         }
     }
 
@@ -227,7 +251,7 @@ public final class SocketListener: @unchecked Sendable {
                 getnameinfo($0, socklen_t(MemoryLayout<sockaddr_storage>.size), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST)
             }
         }
-        return rc == 0 ? String(cString: host) : "?"
+        return rc == 0 ? String(decoding: host.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self) : "?"
     }
 }
 
@@ -285,8 +309,8 @@ public final class SyncServer: @unchecked Sendable {
     public var pairingCode: String { lock.withLock { code } }
     public var port: UInt16 { listener.port }
 
-    public func start(port: UInt16) throws {
-        try listener.start(port: port) { [weak self] transport in await self?.handle(transport) }
+    public func start(port: UInt16, loopbackOnly: Bool = false) throws {
+        try listener.start(port: port, loopbackOnly: loopbackOnly) { [weak self] transport in await self?.handle(transport) }
     }
 
     public func stop() { listener.stop() }

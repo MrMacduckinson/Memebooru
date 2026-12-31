@@ -24,7 +24,7 @@ import MemebooruCore
         let st = try server.collection.media.put(data: Data("bytes".utf8), ext: "txt")
         try server.collection.memes.addAsset(Asset(memeID: m.id, role: .primary, sha256: st.sha256, ext: "txt", mime: "text/plain", bytes: st.bytes))
         let sync = SyncServer(collection: server.collection)
-        try sync.start(port: 0)
+        try sync.start(port: 0, loopbackOnly: true)
         defer { sync.stop() }
         try await pair(phone.collection, sync)
         let ops = try phone.collection.oplog.count()
@@ -40,7 +40,7 @@ import MemebooruCore
     @Test func deletesPropagateThroughTheServerToAThirdDevice() async throws {
         let server = try TempCollection(), phone = try TempCollection(), mac = try TempCollection()
         let sync = SyncServer(collection: server.collection)
-        try sync.start(port: 0)
+        try sync.start(port: 0, loopbackOnly: true)
         defer { sync.stop() }
         try await pair(phone.collection, sync)
         try await pair(mac.collection, sync)
@@ -63,7 +63,7 @@ import MemebooruCore
     @Test func twoClientsEditingTheSameMemeConverge() async throws {
         let server = try TempCollection(), phone = try TempCollection(), mac = try TempCollection()
         let sync = SyncServer(collection: server.collection)
-        try sync.start(port: 0)
+        try sync.start(port: 0, loopbackOnly: true)
         defer { sync.stop() }
         try await pair(phone.collection, sync)
         try await pair(mac.collection, sync)

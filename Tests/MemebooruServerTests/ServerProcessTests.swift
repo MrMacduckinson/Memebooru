@@ -80,7 +80,7 @@ struct ServerProcessTests {
         let coll = dir.appendingPathComponent("data/Мемы.memebooru")
         let env = ServerBinary.environment(home: dir, ["MEMEBOORU_NAME": "proc-server"])
 
-        let server = try ServerBinary.Running(["-c", coll.path, "--port", "0"], env: env)
+        let server = try ServerBinary.Running(["--loopback-only", "-c", coll.path, "--port", "0"], env: env)
         defer { server.terminate() }
         // The listener starts before the daemon reports whether Telegram is enabled.
         let ready = "telegram: no TELEGRAM_BOT_TOKEN — running sync only"
@@ -118,7 +118,7 @@ struct ServerProcessTests {
             return try #require(json?["id"] as? String)
         }
         let id1 = try deviceID()
-        let restarted = try ServerBinary.Running(["-c", coll.path], env: ServerBinary.environment(home: dir, ["MEMEBOORU_NAME": "proc-server", "MEMEBOORU_SYNC_PORT": "0"]))
+        let restarted = try ServerBinary.Running(["--loopback-only", "-c", coll.path], env: ServerBinary.environment(home: dir, ["MEMEBOORU_NAME": "proc-server", "MEMEBOORU_SYNC_PORT": "0"]))
         defer { restarted.terminate() }
         try #require(await eventually(.seconds(20)) { restarted.output.contains(ready) }, "Sync-only restart timed out")
         let log2 = restarted.output

@@ -20,10 +20,16 @@ struct DetailNavigator<Base: View>: View {
     private var stack: [PostEditor] { library.detailStack }
     private var swiping: Bool { drag > 0 }
     private var open: Bool { !stack.isEmpty || library.openStaged != nil }
+    private var pageID: ObjectIdentifier? {
+        if let editor = stack.last { return ObjectIdentifier(editor) }
+        guard library.openStaged != nil, let editor = library.stagingEditor else { return nil }
+        return ObjectIdentifier(editor)
+    }
     private var progress: CGFloat { min(1, drag / Self.armDistance) }
     private var armed: Bool { drag >= Self.armDistance }
 
     var body: some View {
+        let page = pageID
         ZStack(alignment: .leading) {
             base
                 .disabled(open)
@@ -50,16 +56,14 @@ struct DetailNavigator<Base: View>: View {
             if swiping, open { chip.zIndex(1000) }
         }
         .background(
-            SwipeTracker(enabled: open,
-                         onBegan: { open },
+            SwipeTracker(page: page,
                          onChanged: { dx in
                              drag = min(Self.maxDrag, max(0, drag + dx))
                              updateHaptic()
                          },
-                         onEnded: { endDrag() })
+                         onEnded: { completed in endDrag(completed && page == pageID) })
         )
-        .onChange(of: library.popToken) { _, _ in library.popDetailImmediate() }
-        .onChange(of: open) { _, o in if !o { drag = 0; wasArmed = false } }
+        .onChange(of: page) { drag = 0; wasArmed = false }
         .ignoresSafeArea()
     }
 
@@ -82,8 +86,8 @@ struct DetailNavigator<Base: View>: View {
         .allowsHitTesting(false)
     }
 
-    private func endDrag() {
-        if armed {
+    private func endDrag(_ completed: Bool) {
+        if completed && armed {
             library.popDetailImmediate()
             drag = 0; wasArmed = false
         } else {

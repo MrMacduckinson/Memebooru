@@ -28,6 +28,10 @@ public final class UndoLog: @unchecked Sendable {
             guard op == "stage_tags", let data else { return nil }
             return try? JSONDecoder().decode(TagAddition.self, from: Data(data.utf8))
         }
+        public var removedDraft: StagedItem? {
+            guard op == "stage_removed" else { return nil }
+            return try? StagedItemDTO.decode(data)
+        }
     }
 
     public struct TagAddition: Codable, Sendable {
@@ -154,7 +158,11 @@ public final class UndoLog: @unchecked Sendable {
 
     public func undo(_ batchID: Int64) throws {
         try collection.staging.fileTransaction { files in
-            guard try isPending(batchID) else { return }
+            guard let kind = try pendingKind(batchID) else { return }
+            if kind == "discard" {
+                try restoreDiscard(in: batchID, files: &files)
+                return
+            }
             // reverse order; skip entries already restored individually
             let entries = try db.query("SELECT id, op, data FROM undo_entry WHERE batch_id = ? AND undone = 0 ORDER BY id DESC", [batchID]) {
                 ($0.int64("id"), $0.string("op"), $0.optString("data"))
@@ -167,30 +175,84 @@ public final class UndoLog: @unchecked Sendable {
         }
     }
 
-    /// Restore one item. Marks the batch fully undone once its last remaining item is restored.
+    /// A discarded tweet and its hidden context are one item, even in older per-file history.
     public func restoreEntry(_ entryID: Int64) throws {
         try collection.staging.fileTransaction { files in
             guard let e = try db.first("SELECT batch_id, op, data, undone FROM undo_entry WHERE id = ?", [entryID], {
                 (batch: $0.int64("batch_id"), op: $0.string("op"), data: $0.optString("data"), undone: $0.int("undone") != 0)
-            }), !e.undone, try isPending(e.batch) else { return }
+            }), !e.undone, let kind = try pendingKind(e.batch) else { return }
+            if kind == "discard" {
+                let draft = try StagedItemDTO.decode(e.data)
+                try restoreDiscard(in: e.batch, rootID: draft.parentID ?? draft.id, files: &files)
+                return
+            }
             try apply(op: e.op, data: e.data, batchID: e.batch, files: &files)
             try markUndone(entryID, in: e.batch)
         }
     }
 
-    private func markUndone(_ entry: Int64, in batch: Int64) throws {
+    // Both Restore and Restore all operate on whole draft families. Two different replies may
+    // have a copy of the same quoted tweet, so only draft IDs define membership and conflicts.
+    private func restoreDiscard(in batch: Int64, rootID: String? = nil, files: inout StagingArea.FileChanges) throws {
+        // Skip unrelated drafts before decoding. Unidentifiable entries still fail closed.
+        let rows = try db.query("""
+            SELECT e.id, e.op, e.data, e.undone, s.id, s.parent_id
+            FROM undo_entry e LEFT JOIN staged s ON s.id = json_extract(e.data, '$.item.id')
+            WHERE e.batch_id = ?1 AND (?2 IS NULL OR
+                coalesce(json_extract(e.data, '$.item.parentID'), json_extract(e.data, '$.item.id'), ?2) = ?2)
+            ORDER BY e.id DESC
+            """, [batch, rootID]) { row in
+            guard row.string(1) == "stage_removed" else { throw CollectionError("Unknown discarded item.") }
+            return (id: row.int64(0), item: try StagedItemDTO.decode(row.optString(2)), undone: row.int(3) != 0,
+                    present: !row.isNull(4), parent: row.optString(5))
+        }
+        let staging = collection.staging
+        let groups = Dictionary(grouping: rows) { $0.item.parentID ?? $0.item.id }
+        for (root, drafts) in groups {
+            guard drafts.contains(where: { !$0.undone }) else { continue }
+            guard drafts.contains(where: { $0.item.id == root && $0.item.parentID == nil }) else {
+                throw CollectionError("The original draft is missing from this action.")
+            }
+            for draft in drafts {
+                // Older versions could restore one reply. Keep any edits made since then.
+                if draft.undone {
+                    guard draft.present, draft.parent == draft.item.parentID else {
+                        throw CollectionError("A previously restored draft is no longer in this thread.")
+                    }
+                    continue
+                }
+                guard !draft.present else { throw CollectionError("This draft is already in Staging.") }
+                try staging.restore(draft.item, fromTrash: batch, files: &files)
+                guard db.changes == 1 else { throw CollectionError("Could not restore a draft.") }
+                try markEntryUndone(draft.id)
+            }
+        }
+        try finishIfRestored(batch)
+    }
+
+    private func markEntryUndone(_ entry: Int64) throws {
         try db.run("UPDATE undo_entry SET undone = 1 WHERE id = ?", [entry])
         guard db.changes == 1 else { throw CollectionError("Could not update History.") }
+    }
+
+    private func markUndone(_ entry: Int64, in batch: Int64) throws {
+        try markEntryUndone(entry)
+        try finishIfRestored(batch)
+    }
+
+    private func finishIfRestored(_ batch: Int64) throws {
         try db.run("""
             UPDATE undo_batch SET undone = 1 WHERE id = ?
             AND NOT EXISTS (SELECT 1 FROM undo_entry WHERE batch_id = ? AND undone = 0)
             """, [batch, batch])
     }
 
-    private func isPending(_ id: Int64) throws -> Bool {
-        guard let count = try db.first("SELECT count FROM undo_batch WHERE id = ? AND undone = 0", [id], { $0.int(0) }) else { return false }
-        guard count > 0 else { throw CollectionError("This action hasn't finished yet.") }
-        return true
+    private func pendingKind(_ id: Int64) throws -> String? {
+        guard let batch = try db.first("SELECT count, kind FROM undo_batch WHERE id = ? AND undone = 0", [id], {
+            (count: $0.int(0), kind: $0.string(1))
+        }) else { return nil }
+        guard batch.count > 0 else { throw CollectionError("This action hasn't finished yet.") }
+        return batch.kind
     }
 
     private func apply(op: String, data: String?, batchID: Int64, files: inout StagingArea.FileChanges) throws {
@@ -210,8 +272,7 @@ public final class UndoLog: @unchecked Sendable {
                 try collection.memes.removeRelation(from: d.kept, to: d.removed, kind: d.kind)
             }
         case "stage_removed":                            // undo a discard → restore row + files
-            guard let data else { throw CollectionError("missing discarded item") }
-            let item = try JSONDecoder().decode(StagedItemDTO.self, from: Data(data.utf8)).item
+            let item = try StagedItemDTO.decode(data)
             try collection.staging.restore(item, fromTrash: batchID, files: &files)
         case "stage_created":                            // undo a combine / split → drop what it made
             if let id = data { try collection.staging.discard(id, files: &files) }
@@ -221,4 +282,11 @@ public final class UndoLog: @unchecked Sendable {
 }
 
 /// Serializable staged item for the undo log.
-struct StagedItemDTO: Codable { let item: StagedItem }
+struct StagedItemDTO: Codable {
+    let item: StagedItem
+
+    static func decode(_ data: String?) throws -> StagedItem {
+        guard let data else { throw CollectionError("missing discarded item") }
+        return try JSONDecoder().decode(Self.self, from: Data(data.utf8)).item
+    }
+}

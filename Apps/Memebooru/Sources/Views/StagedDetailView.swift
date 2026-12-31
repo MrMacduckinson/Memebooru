@@ -235,9 +235,9 @@ struct StagedDetailView: View {
 
     private func breadcrumb(_ item: StagedItem) -> some View {
         FlowLayout(spacing: Space.xs, lineSpacing: Space.s) {
-            LinkText(text: "← Staging", size: 14, weight: .bold) { if save(item) != nil { library.popDetail() } }.accessibilityIdentifier("stagedBack")
+            LinkText(text: "← Staging", size: 14, weight: .bold) { library.popDetailImmediate() }.accessibilityIdentifier("stagedBack")
             Text("/").zfont(12).foregroundStyle(Theme.faint)
-            LinkText(text: item.kind.categoryName, size: 12) { if save(item) != nil { library.stagingKind = item.kind; library.popDetail() } }
+            LinkText(text: item.kind.categoryName, size: 12) { if save(item) != nil { library.stagingKind = item.kind; library.popDetailImmediate() } }
             if let n = library.shownStaged.firstIndex(where: { $0.id == item.id }) {
                 Text("· \(n + 1) of \(library.shownStaged.count)").zfont(12).foregroundStyle(Theme.muted)
                     .accessibilityIdentifier("stagedPosition")
@@ -352,7 +352,7 @@ struct StagedDetailView: View {
                         .accessibilityIdentifier("stagedTitle")
                     HStack(spacing: Space.xs) {
                         Text("in").foregroundStyle(Theme.text)
-                        LinkText(text: item.kind.categoryName, size: 12) { if save(item) != nil { library.stagingKind = item.kind; library.popDetail() } }
+                        LinkText(text: item.kind.categoryName, size: 12) { if save(item) != nil { library.stagingKind = item.kind; library.popDetailImmediate() } }
                         Text("· from \(item.source) · staged " + Date(timeIntervalSince1970: Double(item.addedAt) / 1000).formatted(date: .abbreviated, time: .shortened))
                             .foregroundStyle(Theme.muted)
                     }

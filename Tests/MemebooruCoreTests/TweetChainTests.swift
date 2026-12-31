@@ -122,6 +122,153 @@ private struct Conversation: TweetSource, HTTPClient {
         #expect(try c.staging.count() == 1 && c.staging.chain(of: item.id).count == 4)   // undo brings them all back
     }
 
+    @Test(arguments: [false, true])
+    func restoringEitherEndOfAThreadLeavesOtherDraftsInTrash(selectChild: Bool) async throws {
+        let t = try TempCollection(), c = t.collection
+        let src = Conversation()
+        let importer = TweetImporter(staging: c.staging, source: src, http: src, archive: false)
+        let root = try await importer.stage(Conversation.root)
+        _ = await c.staging.stageChain(of: Conversation.root, under: root.id, loader: TweetChainLoader(source: src),
+                                       importer: importer, known: KnownTweets([Conversation.root.id]))
+        let children = try c.staging.chain(of: root.id)
+        #expect(children.count == 4)
+        let other = try await importer.stage(Conversation.tweet("other"))
+        try c.discardStaged([root, other])
+        let batch = try #require(try c.undo.lastUndoable())
+        let entries = try c.undo.entries(of: batch.id)
+        let selected = try #require(entries.first {
+            selectChild ? $0.removedDraft?.parentID == root.id : $0.removedDraft?.id == root.id
+        })
+        try c.undo.restoreEntry(selected.id)
+        try c.undo.restoreEntry(selected.id)
+        #expect(try c.staging.list() == [root])
+        #expect(try c.staging.chain(of: root.id) == children)
+        for item in [root] + children {
+            #expect(try MediaStore.sha256(of: c.staging.fileURL(item)) == item.sha256)
+        }
+        let pending = try c.undo.entries(of: batch.id).filter { !$0.undone }
+        #expect(pending.compactMap { $0.removedDraft?.id } == [other.id])
+        #expect(try c.undo.lastUndoable()?.id == batch.id)
+        try c.undo.undo(batch.id)
+        #expect(try c.staging.get(other.id) == other)
+        #expect(try c.undo.lastUndoable() == nil)
+    }
+
+    @Test(arguments: [false, true])
+    func restoringPartialThreadPreservesEarlierEdits(childAlreadyRestored: Bool) async throws {
+        let t = try TempCollection(), c = t.collection
+        let src = Conversation()
+        let importer = TweetImporter(staging: c.staging, source: src, http: src, archive: false)
+        let root = try await importer.stage(Conversation.root)
+        let child = try await importer.stage(Conversation.tweet("p1"), parentID: root.id)
+        try c.discardStaged([root])
+        let batch = try #require(try c.undo.lastUndoable())
+        let entries = try c.undo.entries(of: batch.id)
+        var old = childAlreadyRestored ? child : root
+        let restored = try #require(entries.first { $0.removedDraft?.id == old.id })
+        let pending = try #require(entries.first { $0.id != restored.id })
+        // Simulate the old one-row Restore, followed by a manual edit.
+        try c.staging.fileTransaction { files in
+            try c.staging.restore(old, fromTrash: batch.id, files: &files)
+            try c.db.run("UPDATE undo_entry SET undone = 1 WHERE id = ?", [restored.id])
+        }
+        old.context = "edited after restore"
+        try c.staging.update(old)
+        // A detached child or an unavailable parent must not leave new orphan drafts behind.
+        if childAlreadyRestored {
+            try c.db.run("UPDATE staged SET parent_id = NULL WHERE id = ?", [old.id])
+            #expect(throws: CollectionError.self) { try c.undo.restoreEntry(pending.id) }
+            try c.db.run("UPDATE staged SET parent_id = ? WHERE id = ?", [root.id, old.id])
+        } else {
+            try c.db.run("UPDATE staged SET id = 'unavailable' WHERE id = ?", [old.id])
+            #expect(throws: CollectionError.self) { try c.undo.undo(batch.id) }
+            try c.db.run("UPDATE staged SET id = ? WHERE id = 'unavailable'", [old.id])
+        }
+        #expect(try c.undo.entries(of: batch.id).filter(\.undone).map(\.id) == [restored.id])
+        try c.undo.restoreEntry(pending.id)
+        #expect(try c.staging.get(old.id) == old)
+        #expect(try c.staging.list().map(\.id) == [root.id])
+        #expect(try c.staging.chain(of: root.id).map(\.id) == [child.id])
+        #expect(try c.undo.lastUndoable() == nil)
+    }
+
+    @Test(arguments: [false, true])
+    func sharedContextDoesNotMergeIndependentThreads(restoreAll: Bool) async throws {
+        let t = try TempCollection(), c = t.collection
+        let src = Conversation()
+        let importer = TweetImporter(staging: c.staging, source: src, http: src, archive: false)
+        let root = try await importer.stage(Conversation.root)
+        let child = try await importer.stage(Conversation.tweet("p1"), parentID: root.id)
+        let other = try await importer.stage(Conversation.tweet("other", replyTo: "p1"))
+        let sibling = try await importer.stage(Conversation.tweet("p1"), parentID: other.id)
+        try c.discardStaged([root, other])
+        let batch = try #require(try c.undo.lastUndoable())
+        let entries = try c.undo.entries(of: batch.id)
+        let visible = try await importer.stage(Conversation.tweet("p1"), extraTags: ["new"])
+        if !restoreAll {
+            let selected = try #require(entries.first { $0.removedDraft?.id == child.id })
+            try c.undo.restoreEntry(selected.id)
+            #expect(try c.staging.get(other.id) == nil)
+            #expect(try c.staging.get(sibling.id) == nil)
+        }
+        try c.undo.undo(batch.id)
+        #expect(try c.staging.get(visible.id) == visible)
+        #expect(try c.staging.chain(of: root.id) == [child])
+        #expect(try c.staging.chain(of: other.id) == [sibling])
+        #expect(try c.staging.count() == 3)
+        #expect(try c.undo.lastUndoable() == nil)
+    }
+
+    @Test(arguments: [false, true])
+    func draftIDConflictLeavesFilesAndHistoryAvailableForRetry(restoreAll: Bool) async throws {
+        let t = try TempCollection(), c = t.collection
+        let src = Conversation()
+        let importer = TweetImporter(staging: c.staging, source: src, http: src, archive: false)
+        let root = try await importer.stage(Conversation.root)
+        let child = try await importer.stage(Conversation.tweet("p1"), parentID: root.id)
+        try c.discardStaged([root])
+        let batch = try #require(try c.undo.lastUndoable())
+        let entries = try c.undo.entries(of: batch.id)
+        let selected = try #require(entries.first { $0.removedDraft?.id == root.id })
+        let other = try c.staging.add(text: "another draft", source: "test")
+        try c.db.run("UPDATE staged SET id = ? WHERE id = ?", [child.id, other.id])
+        if restoreAll {
+            #expect(throws: CollectionError.self) { try c.undo.undo(batch.id) }
+        } else {
+            #expect(throws: CollectionError.self) { try c.undo.restoreEntry(selected.id) }
+        }
+        #expect(try c.staging.get(child.id)?.textVerbatim == other.textVerbatim)
+        #expect(try c.undo.entries(of: batch.id) == entries)
+        #expect(!FileManager.default.fileExists(atPath: c.staging.fileURL(root).path))
+        try c.db.run("UPDATE staged SET id = ? WHERE id = ?", [other.id, child.id])
+        try c.undo.restoreEntry(selected.id)
+        #expect(try c.staging.get(root.id) == root)
+        #expect(try c.staging.get(other.id) == other)
+        #expect(try c.staging.chain(of: root.id) == [child])
+        #expect(try c.undo.lastUndoable() == nil)
+    }
+
+    @Test func aBrokenUnrelatedEntryDoesNotPreventRestoringOneThread() async throws {
+        let t = try TempCollection(), c = t.collection
+        let src = Conversation()
+        let importer = TweetImporter(staging: c.staging, source: src, http: src, archive: false)
+        let root = try await importer.stage(Conversation.root)
+        let child = try await importer.stage(Conversation.tweet("p1"), parentID: root.id)
+        let other = try c.staging.add(text: "other", source: "test")
+        try c.discardStaged([root, other])
+        let batch = try #require(try c.undo.lastUndoable())
+        let entries = try c.undo.entries(of: batch.id)
+        let selected = try #require(entries.first { $0.removedDraft?.id == root.id })
+        let damaged = try #require(entries.first { $0.removedDraft?.id == other.id })
+        try c.db.run("UPDATE undo_entry SET data = json_remove(data, '$.item.payload') WHERE id = ?", [damaged.id])
+        #expect(throws: (any Error).self) { try c.undo.undo(batch.id) }
+        #expect(try c.staging.count() == 0)
+        try c.undo.restoreEntry(selected.id)
+        #expect(try c.staging.list() == [root])
+        #expect(try c.staging.chain(of: root.id) == [child])
+        #expect(try c.undo.entries(of: batch.id).filter { !$0.undone }.map(\.id) == [damaged.id])
+    }
+
     @Test func likedChainTweetBecomesAPost() async throws {
         let t = try TempCollection()
         let c = t.collection

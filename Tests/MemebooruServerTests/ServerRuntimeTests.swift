@@ -95,7 +95,7 @@ func eventually(_ timeout: Duration = .seconds(5), _ condition: () throws -> Boo
 
 func settings(_ path: URL, token: String? = nil, allowed: Set<Int64> = [], wayback: Bool = false) -> ServerSettings {
     ServerSettings(collectionPath: path.path, syncPort: 0, deviceName: "test-server", wayback: wayback, botToken: token,
-                   allowedUsers: allowed, cacheChat: nil, apiBase: URL(string: "http://127.0.0.1:9/never-used")!, warm: false)
+                   allowedUsers: allowed, cacheChat: nil, apiBase: URL(string: "http://127.0.0.1:9/never-used")!, warm: false, loopbackOnly: true)
 }
 
 @Suite(.serialized) struct ServerRuntimeTests {
@@ -128,7 +128,7 @@ func settings(_ path: URL, token: String? = nil, allowed: Set<Int64> = [], wayba
         // …the phone pairs with the rotated code, gets it, and adds its own…
         let fromPhone = Meme(kind: .text, textVerbatim: "from the phone")
         try phone.collection.memes.insert(fromPhone, tags: ["phone"])
-        let t2 = try await SocketTransport.connect(host: "localhost", port: port)
+        let t2 = try await SocketTransport.connect(host: "127.0.0.1", port: port)
         let r2 = try await SyncSession(collection: phone.collection, transport: t2, role: .initiator, pairingCode: rt.sync.pairingCode).run()
         #expect(r2.paired && r2.applied > 0)
         #expect(try phone.collection.search.search("мак").memes.map(\.id) == [fromMac.id])

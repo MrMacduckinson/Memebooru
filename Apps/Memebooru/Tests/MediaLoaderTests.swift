@@ -221,6 +221,65 @@ private final class Counter: @unchecked Sendable {
     }
 }
 
+#if os(macOS)
+@MainActor
+@Suite struct SwipeBackTests {
+    @Test func onlyHorizontalSwipesInsideTheCurrentPageCanGoBack() throws {
+        let frame = NSRect(x: -3000, y: 0, width: 400, height: 300)
+        let window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+        let other = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+        let page = NSView(frame: NSRect(x: 100, y: 0, width: 300, height: 250))
+        try #require(window.contentView).addSubview(page)
+        let coordinator = SwipeTracker.Coordinator()
+        var ends: [Bool] = []
+        coordinator.bind(SwipeTracker(page: ObjectIdentifier(page), onChanged: { _ in }, onEnded: { ends.append($0) }))
+        func begin(_ target: NSWindow, x: CGFloat = 150, y: CGFloat = 150, dy: CGFloat = 0, precise: Bool = true) -> Bool {
+            coordinator.consume(.began, dx: 80, dy: dy, precise: precise, window: target, location: NSPoint(x: x, y: y), in: page)
+        }
+        #expect(!begin(other))
+        #expect(!begin(window, x: 50))   // sidebar
+        #expect(!begin(window, y: 270))  // header
+        #expect(!begin(window, dy: 90))
+        #expect(!begin(window, precise: false))
+        #expect(begin(window))
+        #expect(coordinator.consume(.cancelled, dx: 0, dy: 0, precise: true, window: window, location: .zero, in: page))
+        #expect(ends == [false])
+        #expect(begin(window))
+        #expect(coordinator.consume(.ended, dx: 0, dy: 0, precise: true, window: window, location: .zero, in: page))
+        #expect(ends == [false, true])
+    }
+
+    @Test func changingOrClosingThePageDropsThePreviousGesture() throws {
+        let window = NSWindow(contentRect: NSRect(x: -3000, y: 0, width: 400, height: 300),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        let page = try #require(window.contentView)
+        let coordinator = SwipeTracker.Coordinator()
+        var pops = 0
+        func show(_ id: ObjectIdentifier?) {
+            coordinator.bind(SwipeTracker(page: id, onChanged: { _ in }, onEnded: { if $0 { pops += 1 } }))
+        }
+        func event(_ phase: NSEvent.Phase, dx: CGFloat = 0, dy: CGFloat = 0) -> Bool {
+            coordinator.consume(phase, dx: dx, dy: dy, precise: true, window: window, location: NSPoint(x: 50, y: 50), in: page)
+        }
+        show(ObjectIdentifier(page))
+        #expect(event(.began, dx: 80))
+        show(ObjectIdentifier(window))
+        #expect(!event(.ended))
+        #expect(event(.began, dx: 80))
+        show(nil)
+        #expect(!event(.began, dx: 80))
+        show(ObjectIdentifier(page))
+        #expect(!event(.changed, dy: 40))
+        #expect(!event(.ended))
+        #expect(event(.began, dx: 80))
+        #expect(!event(.began, dy: 40))
+        #expect(!event(.changed, dy: 40))
+        #expect(!event(.ended))
+        #expect(pops == 0)
+    }
+}
+#endif
+
 @MainActor
 @Suite struct LayoutMathTests {
     @Test func fittingKeepsTheShapeInsideTheBox() {

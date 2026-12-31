@@ -13,7 +13,7 @@ import MemebooruNet
         let onServer = Meme(kind: .text, textVerbatim: "from the server")
         try server.memes.insert(onServer, tags: ["vps"])
         let sync = SyncServer(collection: server)
-        try sync.start(port: 0)
+        try sync.start(port: 0, loopbackOnly: true)
         defer { sync.stop() }
 
         let c = try await CLICollection()
@@ -60,7 +60,7 @@ import MemebooruNet
 
     @Test func connectToAClosedPortFails() async throws {
         let l = SocketListener()
-        try l.start(port: 0) { _ in }
+        try l.start(port: 0, loopbackOnly: true) { _ in }
         let port = l.port
         l.stop()
         let c = try await CLICollection()

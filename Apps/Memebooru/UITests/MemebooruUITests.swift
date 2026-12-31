@@ -185,6 +185,26 @@ final class MemebooruUITests: XCTestCase {
         waitGone(el("undoButton"), "tag undo strip closed")
     }
 
+    func testHistoryPreviewsDeletedPostsWithoutAnEditorAndRestoresThem() throws {
+        launch(try SeededCollection.make { s in try s.commit(s.text("A short story")) })
+        wait("one post") { postCells.count == 1 }
+        postCells.firstMatch.click()
+        el("deletePost").click()
+        waitText("emptyState", "No posts yet")
+        el("nav.History").click()
+        el("history.expand").click()
+        el("history.preview").click()
+        let restore = el("history.restorePreview")
+        XCTAssertTrue(restore.waitForExistence(timeout: 4))
+        XCTAssertFalse(el("postText").exists || el("editPostTags").exists || el("deletePost").exists)
+        restore.click()
+        waitGone(restore, "preview closes")
+        el("nav.Posts").click()
+        wait("restored post") { postCells.count == 1 }
+        postCells.firstMatch.click()
+        XCTAssertTrue(el("postText").waitForExistence(timeout: 4))
+    }
+
     func testHistoryUndoesTagsPerDraftAndAsABatchAfterRelaunch() throws {
         let collection = try SeededCollection.make { s in
             let first = try s.picture("first", pattern: 1, tags: ["cat"])

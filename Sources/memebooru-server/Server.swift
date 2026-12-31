@@ -29,6 +29,8 @@ struct Server: AsyncParsableCommand {
     var collection: String?
     @Option(name: .long, help: "TCP port for device sync (default 7300).")
     var port: UInt16?
+    @Flag(name: .long, help: "Accept sync connections only on 127.0.0.1.")
+    var loopbackOnly = false
     @Option(name: .long, help: "Name shown to paired devices (default: memebooru-server).")
     var name: String?
     @Option(name: .long, help: "Telegram bot token from @BotFather. Omit to run sync only.")
@@ -71,7 +73,7 @@ struct Server: AsyncParsableCommand {
             cacheChat: cacheChat ?? env["TELEGRAM_CACHE_CHAT"].flatMap(Int64.init),
             // TELEGRAM_API_BASE: a self-hosted Bot API server (lifts the 20 MB download limit), or a test double.
             apiBase: env["TELEGRAM_API_BASE"].flatMap(URL.init(string:)) ?? URL(string: "https://api.telegram.org")!,
-            warm: warm)
+            warm: warm, loopbackOnly: loopbackOnly)
     }
 
     /// Stable identity of this server, kept beside the collection on the data volume
@@ -112,6 +114,7 @@ struct ServerSettings: Sendable, Equatable {
     var cacheChat: Int64?
     var apiBase: URL
     var warm: Bool
+    var loopbackOnly = false
 }
 
 /// The running parts of the server over one open collection: sync listener, Wayback worker, and the
@@ -136,7 +139,7 @@ final class ServerRuntime: @unchecked Sendable {
         // Sync
         let sync = SyncServer(collection: c)
         sync.onEvent = { line in log("sync: \(line)") }
-        try sync.start(port: s.syncPort)
+        try sync.start(port: s.syncPort, loopbackOnly: s.loopbackOnly)
         log("collection \(c.url.path) — \((try? c.memes.count()) ?? 0) posts, device \"\(c.deviceName)\"")
         log("sync: listening on port \(sync.port); pairing code \(sync.pairingCode) (also /code in the bot)")
 

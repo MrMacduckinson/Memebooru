@@ -134,6 +134,120 @@ import MemebooruCore
 
 @MainActor
 @Suite(.serialized) struct PostSearchTests {
+    @Test func deletedPostsStayInHistoryAndCannotBeDeletedAgain() throws {
+        let f = try AppFixture(); defer { f.tearDown() }
+        let l = f.library, c = f.collection
+        let post = Meme(kind: .text, textVerbatim: "preview")
+        try c.memes.insert(post)
+        l.reloadAll()
+        #expect(l.delete(post.id))
+        let batch = try #require(l.undoBar)
+        l.go(.history)
+        let preview = try #require(l.undoEntries(of: batch.id).first)
+        #expect(preview.meme?.textVerbatim == "preview" && preview.meme?.deletedAt != nil)
+        l.openDetail(post.id)
+        #expect(l.detailStack.isEmpty)
+        #expect(!l.delete(post.id))
+        #expect(try c.undo.allBatches() == [batch])
+        l.errorMessage = nil
+        try c.db.exec("""
+            CREATE TEMP TRIGGER fail_restore BEFORE UPDATE OF deleted_at ON meme
+            BEGIN SELECT RAISE(ABORT, 'unable to restore'); END
+            """)
+        l.restoreUndoEntry(preview.id)
+        #expect(l.errorMessage?.contains("unable to restore") == true)
+        #expect(try c.memes.get(post.id)?.deletedAt != nil)
+        #expect(l.undoBar == batch && l.undoEntries(of: batch.id).first?.entry.undone == false)
+        try c.db.exec("DROP TRIGGER fail_restore")
+        l.errorMessage = nil
+        l.restoreUndoEntry(preview.id)
+        l.openDetail(post.id)
+        #expect(l.detailStack.last?.saved.deletedAt == nil && l.detailStack.count == 1)
+    }
+
+    @Test func deletingNestedPostClosesOnlyItsOccurrences() throws {
+        let f = try AppFixture(); defer { f.tearDown() }
+        let l = f.library, c = f.collection
+        let a = Meme(kind: .text), b = Meme(kind: .text), third = Meme(kind: .text)
+        for post in [a, b, third] { try c.memes.insert(post) }
+        l.reloadAll()
+        l.openDetail(a.id)
+        l.openDetail(b.id)
+        l.openDetail(third.id)
+        l.openDetail(b.id)
+        l.detailStack.last?.context = "saved"
+        #expect(l.delete(b.id))
+        #expect(l.detailStack.map(\.id) == [a.id, third.id])
+        #expect(l.selection == a.id)
+        l.popDetailImmediate()
+        #expect(l.detailStack.map(\.id) == [a.id])
+        l.undoLast()
+        #expect(l.meme(b.id)?.context == "saved")
+        #expect(l.detailStack.map(\.id) == [a.id])
+    }
+
+    @Test func undoingACommitClosesItsEditorAndPreservesTheUnderlyingPost() throws {
+        let f = try AppFixture(); defer { f.tearDown() }
+        let l = f.library, c = f.collection
+        let first = Meme(kind: .text)
+        try c.memes.insert(first)
+        let summary = try c.commitStaged([f.text("child")])
+        l.reloadAll()
+        l.showUndo(summary)
+        let child = try #require(l.results.first { $0.id != first.id })
+        l.openDetail(first.id)
+        l.openDetail(child.id)
+        l.detailStack.last?.context = "keep before undo"
+        l.undoLast()
+        #expect(l.detailStack.map(\.id) == [first.id])
+        #expect(try c.memes.get(child.id)?.context == "keep before undo")
+        #expect(try c.memes.get(child.id)?.deletedAt != nil)
+        #expect(l.results.map(\.id) == [first.id])
+        #expect(l.go(.gallery))
+    }
+
+    @Test func replyCyclesAndDeletedParentsDoNotReappearInThreads() throws {
+        let f = try AppFixture(); defer { f.tearDown() }
+        let l = f.library, c = f.collection
+        let a = Meme(kind: .tweet), b = Meme(kind: .tweet)
+        try c.memes.insert(a)
+        try c.memes.insert(b)
+        try c.memes.addRelation(Relation(from: a.id, to: b.id, kind: .replyTo))
+        try c.memes.addRelation(Relation(from: b.id, to: a.id, kind: .replyTo))
+        try c.memes.addRelation(Relation(from: a.id, to: b.id, kind: .quote))
+        #expect(l.replyAncestors(of: a.id).map(\.id) == [b.id])
+        #expect(Set(l.relatedPosts(of: b.id).map(\.id)).count == 3)
+        #expect(l.delete(b.id))
+        #expect(l.replyAncestors(of: a.id).isEmpty)
+        #expect(l.quotedTweet(of: a.id) == nil)
+        #expect(l.relatedPosts(of: a.id).isEmpty)
+        l.undoLast()
+        #expect(l.replyParent(of: a.id)?.id == b.id)
+        #expect(l.quotedTweet(of: a.id)?.id == b.id)
+    }
+
+    @Test func discardedThreadHasOneNamedRestoreActionInHistory() throws {
+        let f = try AppFixture(); defer { f.tearDown() }
+        let l = f.library, c = f.collection
+        let root = try f.tweet("101", handle: "example", text: "reply")
+        let url = f.dir.deletingLastPathComponent().appendingPathComponent("parent.json")
+        try Data("{}".utf8).write(to: url)
+        let child = try f.staging.add(file: url, source: "test", kind: .tweet, parentID: root.id)
+        let note = try f.text("another draft")
+        try c.discardStaged([root, note])
+        l.go(.history)
+        let batch = try #require(l.undoBatches.first)
+        let rows = l.undoEntries(of: batch.id)
+        #expect(rows.count == 2)
+        let tweet = try #require(rows.first { $0.draft?.id == root.id })
+        #expect(tweet.draft?.reviewTitle == "@example")
+        l.restoreUndoEntry(tweet.id)
+        #expect(l.stagedItems.map(\.id) == [root.id])
+        #expect(try f.staging.chain(of: root.id).map(\.id) == [child.id])
+        #expect(l.undoEntries(of: batch.id).filter { $0.entry.undone }.count == 1)
+        #expect(try f.staging.get(note.id) == nil)
+    }
+
     #if os(macOS)
     @Test func keyboardCompletesTheSelectedTagWithoutSubmittingOtherTerms() async throws {
         let f = try AppFixture(); defer { f.tearDown() }

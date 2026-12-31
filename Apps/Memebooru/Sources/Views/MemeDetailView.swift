@@ -30,6 +30,7 @@ struct MemeDetailView: View {
                 .task(id: id) {
                     guard meme.kind == .tweet, !library.replyAncestors(of: id).isEmpty else { return }
                     try? await Task.sleep(for: .milliseconds(30))
+                    guard !Task.isCancelled else { return }
                     proxy.scrollTo(TweetThreadView.focalID, anchor: .top)
                 }
             }
@@ -63,7 +64,7 @@ struct MemeDetailView: View {
 
     private func breadcrumb(_ meme: Meme) -> some View {
         FlowLayout(spacing: Space.xs, lineSpacing: Space.s) {
-            LinkText(text: "← " + library.postBackTitle, size: 14, weight: .bold) { library.popDetail() }.accessibilityIdentifier("postBack")
+            LinkText(text: "← " + library.postBackTitle, size: 14, weight: .bold) { library.popDetailImmediate() }.accessibilityIdentifier("postBack")
             Text("/").zfont(12).foregroundStyle(Theme.faint)
             LinkText(text: meme.kind.categoryName, size: 12) { library.search(tag: meme.kind.kindTag) }
             if let position = library.postPosition(id) {
@@ -279,7 +280,8 @@ struct MemeDetailView: View {
                                StagedDetailView.editSymbol(meme.kind)) { library.editTarget = .meme(meme.id) }
                 }
                 if library.formats(of: meme.id).primary != nil { actionLink("Export…", "square.and.arrow.down") { exporting = true } }
-                actionLink("Delete", "trash", danger: true) { if library.delete(meme.id) { library.popDetailImmediate() } }
+                actionLink("Delete", "trash", danger: true) { library.delete(meme.id) }
+                    .accessibilityIdentifier("deletePost")
             }
             .padding(.leading, Space.l)   // icons line up with the Share icon inside the button above
         }
@@ -346,23 +348,20 @@ struct MemeDetailView: View {
 
     /// "Featured in:" — related posts with their relation.
     @ViewBuilder private func related(_ meme: Meme) -> some View {
-        let rels = library.relations(of: meme.id)
-        if !rels.isEmpty {
+        let links = library.relatedPosts(of: meme.id)
+        if !links.isEmpty {
             SectionBlock("Related") {
-                ForEach(rels, id: \.to.rawValue) { r in
-                    let other = r.from == meme.id ? r.to : r.from
-                    if let m = library.meme(other) {
-                        Button { library.openDetail(other) } label: {
-                            HStack(spacing: Space.m) {
-                                ThumbMini(meme: m).thumbShadow()
-                                VStack(alignment: .leading, spacing: Space.xs / 2) {
-                                    Text(r.from == meme.id ? r.kind.rawValue.capitalized : "\(r.kind.rawValue.capitalized) of this").dfont(15).foregroundStyle(Theme.link)
-                                    Text(m.kind.categoryName).zfont(11).foregroundStyle(Theme.muted)
-                                }
+                ForEach(links) { link in
+                    Button { library.openDetail(link.post.id) } label: {
+                        HStack(spacing: Space.m) {
+                            ThumbMini(meme: link.post).thumbShadow()
+                            VStack(alignment: .leading, spacing: Space.xs / 2) {
+                                Text(link.label).dfont(15).foregroundStyle(Theme.link)
+                                Text(link.post.kind.categoryName).zfont(11).foregroundStyle(Theme.muted)
                             }
-                            .contentShape(Rectangle())
-                        }.buttonStyle(.plain).linkPointer()
-                    }
+                        }
+                        .contentShape(Rectangle())
+                    }.buttonStyle(.plain).linkPointer()
                 }
             }
         }

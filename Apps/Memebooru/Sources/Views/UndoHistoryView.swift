@@ -26,6 +26,7 @@ private struct UndoBatchRow: View {
     let batch: UndoLog.Batch
     @State private var expanded = false
     @State private var items: [UndoEntryVM] = []
+    @State private var preview: UndoEntryVM?
 
     private var date: String {
         Date(timeIntervalSince1970: Double(batch.createdAt) / 1000).formatted(date: .abbreviated, time: .shortened)
@@ -61,7 +62,13 @@ private struct UndoBatchRow: View {
             }
         }
         .card()
-        .onChange(of: library.stagingVersion) { if expanded { reload() } }
+        .onChange(of: [library.stagingVersion, library.threadVersion]) { if expanded { reload() } }
+        .sheet(item: $preview) { item in
+            if let post = item.meme {
+                let canRestore = restores && !batch.undone && !item.entry.undone
+                DeletedPostPreview(post: post, restoreID: canRestore ? item.id : nil)
+            }
+        }
     }
 
     private var header: some View {
@@ -127,12 +134,17 @@ private struct UndoBatchRow: View {
         VStack(alignment: .leading, spacing: Space.xs) {
             Group {
                 if let m = item.meme {
-                    Button { library.openDetail(m.id) } label: {
+                    Button {
+                        if m.deletedAt != nil { preview = item }
+                        else { library.openDetail(m.id) }
+                    } label: {
                         ThumbCell(meme: m, size: CGSize(width: side, height: side)).contentShape(Rectangle())
                     }.buttonStyle(.plain).linkPointer()
+                        .accessibilityLabel("View \(name(item))")
+                        .accessibilityIdentifier("history.preview")
                 } else {
-                    LitCard(label: "ITEM") {
-                        Image(systemName: "doc").font(.system(size: 20)).foregroundStyle(Theme.faint).frame(maxWidth: .infinity, maxHeight: .infinity)
+                    LitCard(label: item.draft == nil ? "ITEM" : "DRAFT") {
+                        Image(systemName: item.draft?.kind.symbol ?? "doc").font(.system(size: 20)).foregroundStyle(Theme.faint).frame(maxWidth: .infinity, maxHeight: .infinity)
                     }.thumbShadow()
                 }
             }
@@ -150,11 +162,13 @@ private struct UndoBatchRow: View {
                     library.restoreUndoEntry(item.entry.id)
                 }
                 .disabled(!library.canUndo || batch.count == 0)
+                .accessibilityLabel("\(restore ? "Restore" : "Undo") \(name(item))")
             }
         }
     }
 
     private func name(_ item: UndoEntryVM) -> String {
+        if let draft = item.draft { return draft.reviewTitle }
         if let m = item.meme {
             if let a = library.primaryAsset(of: m.id), let n = a.originalName { return n }
             if let t = m.textExact ?? m.textVerbatim, !t.isEmpty { return String(t.prefix(24)) }
@@ -164,4 +178,64 @@ private struct UndoBatchRow: View {
     }
 
     private func reload() { items = expanded ? library.undoEntries(of: batch.id) : [] }
+}
+
+struct DeletedPostPreview: View {
+    @Environment(Library.self) private var library
+    @Environment(\.dismiss) private var dismiss
+    let post: Meme
+    let restoreID: Int64?
+
+    var body: some View {
+        VStack(spacing: Space.m) {
+            HStack(spacing: Space.m) {
+                Text("Deleted post").dfont(20).foregroundStyle(Theme.text).lineLimit(1).minimumScaleFactor(0.75)
+                Spacer()
+                GlassButton(title: "Close") { dismiss() }.keyboardShortcut(.cancelAction)
+                if let restoreID {
+                    GlassButton(title: "Restore", prominent: true) {
+                        dismiss()
+                        library.restoreUndoEntry(restoreID)
+                    }
+                    .disabled(!library.canUndo)
+                    .accessibilityIdentifier("history.restorePreview")
+                }
+            }
+            Rule()
+            ScrollView {
+                VStack(alignment: .leading, spacing: Space.m) {
+                    if post.kind == .tweet {
+                        TweetCardView(model: library.tweetModel(post))
+                    } else if [.image, .video, .gif].contains(post.kind) {
+                        AspectFitBox(aspect: max(0.2, library.aspect(for: post)), maxHeight: 540) {
+                            MediaViewer(meme: post)
+                        }
+                    } else {
+                        MediaViewer(meme: post)
+                    }
+                    let tags = library.tags(of: post.id)
+                    if !tags.isEmpty {
+                        Text(tags.map(\.name).joined(separator: "  ")).zfont(12).foregroundStyle(Theme.link)
+                    }
+                    if let text = post.textExact, !text.isEmpty,
+                       ![.text, .article].contains(post.kind) || (post.textVerbatim != nil && post.textVerbatim != text) {
+                        Text(text).zfont(13).foregroundStyle(Theme.text).textSelection(.enabled)
+                    }
+                    if ![.text, .article, .tweet].contains(post.kind), let words = post.textVerbatim,
+                       !words.isEmpty, post.textExact != words {
+                        Text(words).zfont(13).foregroundStyle(Theme.muted).textSelection(.enabled)
+                    }
+                    if let context = post.context, !context.isEmpty {
+                        Text(context).zfont(13).foregroundStyle(Theme.text).textSelection(.enabled)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .padding(Space.l)
+        .pageBackground()
+        #if os(macOS)
+        .frame(minWidth: 420, idealWidth: 650, minHeight: 320, idealHeight: 540)
+        #endif
+    }
 }

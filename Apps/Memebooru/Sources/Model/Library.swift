@@ -263,8 +263,6 @@ final class Library {
     var section: Section = .gallery
     /// Stack of open post-detail views, presented as an interactive overlay (browser-style back-swipe).
     private(set) var detailStack: [PostEditor] = []
-    /// Bumped to request an animated pop of the top detail; the navigator runs the animation then removes it.
-    private(set) var popToken = 0
     var wantSearchFocus = false
     var zoomIndex: Int = AppDefaults.store.object(forKey: "zoomIndex") as? Int ?? 3 {
         didSet { AppDefaults.store.set(zoomIndex, forKey: "zoomIndex") }
@@ -546,11 +544,32 @@ final class Library {
 
     // MARK: - Meme access
 
-    func meme(_ id: MemeID) -> Meme? { try? collection?.memes.get(id) }
+    /// Only History reads deleted rows, for its read-only previews.
+    func meme(_ id: MemeID) -> Meme? {
+        guard let post = try? collection?.memes.get(id), post.deletedAt == nil else { return nil }
+        return post
+    }
     func tags(of id: MemeID) -> [Tag] { (try? collection?.memes.tags(of: id)) ?? [] }
     func assets(of id: MemeID) -> [Asset] { (try? collection?.memes.assets(of: id)) ?? [] }
     func primaryAsset(of id: MemeID) -> Asset? { try? collection?.memes.primaryAsset(of: id) }
-    func relations(of id: MemeID) -> [Relation] { (try? collection?.memes.relations(of: id)) ?? [] }
+    private func relations(of id: MemeID) -> [Relation] { (try? collection?.memes.relations(of: id)) ?? [] }
+
+    struct RelatedPost: Identifiable {
+        let post: Meme
+        let relation: Relation
+        var id: String { "\(relation.from.rawValue)|\(relation.to.rawValue)|\(relation.kind.rawValue)" }
+        var label: String {
+            relation.to == post.id ? relation.kind.rawValue.capitalized : "\(relation.kind.rawValue.capitalized) of this"
+        }
+    }
+
+    func relatedPosts(of id: MemeID) -> [RelatedPost] {
+        relations(of: id).compactMap { relation in
+            let other = relation.from == id ? relation.to : relation.from
+            guard other != id, let post = meme(other) else { return nil }
+            return RelatedPost(post: post, relation: relation)
+        }
+    }
 
     func fileURL(_ a: Asset) -> URL? { collection?.media.url(sha256: a.sha256, ext: a.ext) }
 
@@ -665,7 +684,14 @@ final class Library {
     func delete(_ id: MemeID) -> Bool {
         guard let collection, savePost() else { return false }
         do {
-            let summary = try collection.deleteMeme(id)
+            let summary = try collection.db.transaction {
+                guard let post = try collection.memes.get(id), post.deletedAt == nil else {
+                    throw CollectionError("This post is no longer available.")
+                }
+                return try collection.deleteMeme(id)
+            }
+            detailStack.removeAll { $0.id == id }
+            threadVersion += 1
             reloadPosts()
             if selection == id { selection = nil }
             showUndo(summary)
@@ -692,8 +718,10 @@ final class Library {
     }
     /// Ancestors up the reply chain, nearest first.
     func replyAncestors(of id: MemeID) -> [Meme] {
-        var out: [Meme] = []; var cur = id; var guardN = 0
-        while let p = replyParent(of: cur), guardN < 50 { out.append(p); cur = p.id; guardN += 1 }
+        var out: [Meme] = [], seen: Set<MemeID> = [id]
+        while out.count < 50, let p = replyParent(of: out.last?.id ?? id), seen.insert(p.id).inserted {
+            out.append(p)
+        }
         return out
     }
     func threadPending(of id: MemeID) -> (parent: Bool, quoted: Bool) {
@@ -773,6 +801,20 @@ final class Library {
         guard let c = collection else { return [] }
         do {
             let entries = try c.undo.entries(of: batchID)
+            if undoBatches.first(where: { $0.id == batchID })?.kind == "discard" {
+                // Older versions could restore just the parent. Target a pending part.
+                let items = entries.map { (entry: $0, draft: $0.removedDraft) }
+                var pending: [String: UndoLog.Entry] = [:]
+                for (entry, draft) in items where !entry.undone {
+                    if let draft { pending[draft.parentID ?? draft.id] = entry }
+                }
+                let roots = Set(items.compactMap { $0.draft?.id })
+                return items.compactMap { entry, draft in
+                    if let parent = draft?.parentID, roots.contains(parent) { return nil }
+                    let action = draft.flatMap { pending[$0.id] } ?? entry
+                    return UndoEntryVM(entry: action, meme: nil, draft: draft, tags: nil)
+                }
+            }
             let drafts = entries.first?.op == "stage_tags" ? Dictionary(uniqueKeysWithValues: stagedItems.map { ($0.id, $0) }) : [:]
             return try entries.map { e in
                 let addition = e.tagAddition
@@ -797,6 +839,10 @@ final class Library {
         do {
             try action(collection.undo)
             dismissUndo()
+            // Undoing a commit can remove the open post or a page underneath it.
+            detailStack.removeAll { meme($0.id) == nil }
+            if let selection, meme(selection) == nil { self.selection = nil }
+            threadVersion += 1
             reloadAll()
             reloadUndoHistory()
             if let editor = stagingEditor, let item = stagedItems.first(where: { $0.id == editor.id }) {
@@ -840,7 +886,9 @@ final class Library {
     func openDetail(_ id: MemeID, replacing: Bool = false) {
         guard let c = collection, savePost() else { return }
         do {
-            guard let post = try c.memes.get(id) else { throw CollectionError("Post not found.") }
+            guard let post = try c.memes.get(id), post.deletedAt == nil else {
+                throw CollectionError("This post is no longer available.")
+            }
             let editor = PostEditor(post, tags: try c.memes.tags(of: id))
             stopAudioPreview()
             if replacing, !detailStack.isEmpty { detailStack.removeLast() }
@@ -859,19 +907,19 @@ final class Library {
         let j = i + delta
         return results.indices.contains(j) ? results[j].id : nil
     }
-    /// Request an animated pop of the top detail (Back button). The navigator plays the slide-out.
-    func popDetail() { if !detailStack.isEmpty || openStaged != nil { popToken += 1 } }
-    /// Remove the top detail immediately (called by the navigator at the end of its animation).
+    /// Mutate the shared stack once, even when two windows display it.
     func popDetailImmediate() {
         if !detailStack.isEmpty {
             guard savePost() else { return }
             detailStack.removeLast()
-            if let editor = detailStack.last, let post = meme(editor.id) {
+            while let editor = detailStack.last {
+                guard let post = meme(editor.id) else { detailStack.removeLast(); continue }
                 editor.refresh(post, tags: tags(of: editor.id))
                 loadMoreIfNeeded(currentID: editor.id)
+                break
             }
         }
-        else if finishStagedEditing() { openStaged = nil }
+        else if openStaged != nil, finishStagedEditing() { openStaged = nil }
     }
 
     // MARK: - Wayback background worker
