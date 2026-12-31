@@ -223,7 +223,13 @@ extension FormatCase {
         let info = MT.analyzer.analyze(src, kind: fc.kind)
         let probe = try #require(MediaProbe(codecs: info.codecs), "no probe")
         #expect(probe.container == fc.ext)
-        if let alpha = fc.alpha { #expect(probe.hasAlpha == alpha, "alpha: probed \(info.codecs ?? "nil")") }
+        if fc.file == "anim.webp" {
+            // ffprobe 8 reports an undecoded webp stream. The webp_anim decoder in 9 returns ARGB.
+            #expect(probe.video == "webp" || probe.video == "webp_anim")
+            #expect(probe.hasAlpha == (probe.video == "webp_anim"))
+        } else if let alpha = fc.alpha {
+            #expect(probe.hasAlpha == alpha, "alpha: probed \(info.codecs ?? "nil")")
+        }
         if let (w, h) = fc.size { #expect(info.width == w && info.height == h, "size \(String(describing: info.width))×\(String(describing: info.height))") }
         if let s = fc.seconds {
             let ms = try #require(info.durationMs, "no duration")
@@ -337,7 +343,7 @@ extension FormatCase {
                 let info = MT.analyzer.analyze(out, kind: .image)
                 #expect(info.width == 160 && info.height == 90, "\(format.label) \(p.codecs)")
             case .animation where format == .webpAnimated:
-                #expect(p.video == "webp")                                      // ffprobe can't read animated WebP's length
+                #expect(p.video == "webp" || p.video == "webp_anim")
             case .video, .animation: #expect(p.video != nil && (p.durationMs ?? 0) > 500, "\(format.label) \(p.codecs)")
             case .audio: #expect(p.video == nil && p.audio != nil && (p.durationMs ?? 0) > 500, "\(format.label) \(p.codecs)")
             }
