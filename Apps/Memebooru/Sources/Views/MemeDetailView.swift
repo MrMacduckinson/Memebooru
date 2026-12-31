@@ -271,7 +271,7 @@ struct MemeDetailView: View {
                         }
                         actionLink("Add media as meme", "square.and.arrow.down.on.square") { _ = library.extractTweetMedia(meme.id) }
                     }
-                    actionLink("Export as PNG", "photo") { exportTweetPNG(meme) }
+                    actionLink("Export tweet image…", "photo") { exportTweetImage() }
                 }
                 if meme.payload.composite != nil { actionLink("Edit layout…", "rectangle.split.2x1") { library.compositeEditor = .meme(meme.id) } }
                 if MediaEditor.canCrop(meme.kind) || MediaEditor.canTrim(meme.kind), meme.payload.composite == nil {
@@ -398,12 +398,13 @@ struct MemeDetailView: View {
     }
 
     /// The same picture the Telegram bot sends (drawn by the core, stored as the tweet's render).
-    private func exportTweetPNG(_ meme: Meme) {
-        #if os(macOS)
-        guard let asset = library.tweetRender(meme), let src = library.fileURL(asset) else { return }
-        let panel = NSSavePanel(); panel.nameFieldStringValue = "tweet.\(asset.ext)"
-        if panel.runModal() == .OK, let url = panel.url { try? FileManager.default.removeItem(at: url); try? FileManager.default.copyItem(at: src, to: url) }
-        #endif
+    private func exportTweetImage() {
+        guard library.savePost() else { return }
+        guard let image = library.tweetRender(editor.saved) else {
+            if library.errorMessage == nil { library.errorMessage = "Could not render the tweet image." }
+            return
+        }
+        library.presentExport(.file(image), name: "tweet")
     }
 }
 
@@ -422,6 +423,7 @@ struct TagFields: View {
         HStack(spacing: Space.s) {
             Text(label).zfont(12).foregroundStyle(Theme.muted).frame(width: 56 * zoom, alignment: .leading)
             SteadyTextField(text: line, placeholder: "Space-separated tags", size: 13, color: tint, onSubmit: save)
+                .focusedValue(\.editingText, true)
                 .accessibilityLabel(label)
                 .fieldChrome()
         }

@@ -18,7 +18,12 @@ public final class UndoLog: @unchecked Sendable {
         public let data: String?
         public let undone: Bool
         /// The meme this entry restores, when it references one directly (for a preview thumbnail).
-        public var memeID: String? { (op == "delete_meme" || op == "create_meme") ? data : nil }
+        public var memeID: String? {
+            if op == "delete_duplicate", let data {
+                return try? JSONDecoder().decode(DuplicateDeletion.self, from: Data(data.utf8)).removed.rawValue
+            }
+            return (op == "delete_meme" || op == "create_meme") ? data : nil
+        }
         public var tagAddition: TagAddition? {
             guard op == "stage_tags", let data else { return nil }
             return try? JSONDecoder().decode(TagAddition.self, from: Data(data.utf8))
@@ -53,6 +58,39 @@ public final class UndoLog: @unchecked Sendable {
     func record(_ batch: Int64, op: String, data: String?) throws {
         try db.run("INSERT INTO undo_entry(batch_id, op, data) VALUES (?,?,?)", [batch, op, data])
         guard db.changes == 1 else { throw CollectionError("Could not record this action in History.") }
+    }
+
+    private struct DuplicateDeletion: Codable {
+        let kept: MemeID
+        let removed: MemeID
+        let kind: Relation.Kind
+        let operation: String
+    }
+
+    // A relation can be re-added with the same note and creation date. Compare its winning sync operation.
+    private func relationOperation(_ kept: MemeID, _ removed: MemeID, _ kind: Relation.Kind) throws -> String? {
+        try db.scalarString("""
+            SELECT o.op_id FROM field_clock f JOIN oplog o
+              ON o.hlc=f.hlc AND o.entity=f.entity AND o.entity_id=f.entity_id AND o.field=f.field
+            WHERE f.entity='relation' AND f.entity_id=? AND f.field='state'
+            ORDER BY o.seq DESC LIMIT 1
+            """, ["\(kept.rawValue)|\(removed.rawValue)|\(kind.rawValue)"])
+    }
+
+    func recordDuplicate(_ batch: Int64, kept: MemeID, removed: MemeID, kind: Relation.Kind) throws {
+        let exists = try db.scalarInt("""
+            SELECT 1 FROM relation WHERE from_id=? AND to_id=? AND kind=? AND deleted_at IS NULL
+            """, [kept.rawValue, removed.rawValue, kind.rawValue])
+        guard exists == 0 else {
+            try record(batch, op: "delete_meme", data: removed.rawValue)
+            return
+        }
+        try collection.memes.addRelation(Relation(from: kept, to: removed, kind: kind))
+        guard let operation = try relationOperation(kept, removed, kind) else {
+            throw CollectionError("Could not identify the new relation.")
+        }
+        let deletion = DuplicateDeletion(kept: kept, removed: removed, kind: kind, operation: operation)
+        try record(batch, op: "delete_duplicate", data: String(decoding: try JSONEncoder().encode(deletion), as: UTF8.self))
     }
 
     /// Once the user removes a tag, a later re-add belongs to the new edit.
@@ -164,6 +202,13 @@ public final class UndoLog: @unchecked Sendable {
             if let id = data { try collection.memes.delete(MemeID(id)) }
         case "delete_meme":                              // undo a deletion → restore
             if let id = data { try collection.memes.undelete(MemeID(id)) }
+        case "delete_duplicate":
+            guard let data else { throw CollectionError("Missing duplicate history.") }
+            let d = try JSONDecoder().decode(DuplicateDeletion.self, from: Data(data.utf8))
+            try collection.memes.undelete(d.removed)
+            if try relationOperation(d.kept, d.removed, d.kind) == d.operation {
+                try collection.memes.removeRelation(from: d.kept, to: d.removed, kind: d.kind)
+            }
         case "stage_removed":                            // undo a discard → restore row + files
             guard let data else { throw CollectionError("missing discarded item") }
             let item = try JSONDecoder().decode(StagedItemDTO.self, from: Data(data.utf8)).item

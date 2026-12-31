@@ -220,4 +220,83 @@ import Testing
         #expect(try c.memes.count() == 1)
         #expect(try c.memes.get(MemeID("no-such-meme")) == nil)
     }
+
+    @Test func undoDuplicatesRestoresEachPostWithOnlyItsNewRelation() throws {
+        let t = try TempCollection(), c = t.collection
+        let kept = Meme(kind: .image), copies = (0..<3).map { _ in Meme(kind: .image) }
+        for post in [kept] + copies { try c.memes.insert(post) }
+        let existing = Relation(from: kept.id, to: copies[0].id, kind: .duplicate, note: "keep me")
+        try c.memes.addRelation(existing)
+        try c.deleteDuplicates(copies.map(\.id), keeping: kept.id, label: "Keep one")
+
+        let reopened = try Collection.open(at: t.url)
+        let batch = try #require(try reopened.undo.lastUndoable())
+        let entries = try reopened.undo.entries(of: batch.id)
+        #expect(entries.map(\.memeID) == copies.map(\.id.rawValue))
+        #expect(try reopened.memes.count() == 1)
+        #expect(try reopened.memes.relations(of: kept.id).count == 3)
+        try reopened.undo.restoreEntry(entries[1].id)
+        #expect(try reopened.memes.count() == 2)
+        #expect(try reopened.memes.relations(of: copies[1].id).isEmpty)
+        #expect(try reopened.memes.relations(of: copies[2].id).count == 1)
+        #expect(try reopened.undoLast() == "Keep one")
+        #expect(try reopened.memes.count() == 4)
+        #expect(try reopened.memes.relations(of: kept.id) == [existing])
+    }
+
+    @Test func undoCropPreservesReaddedRelationAndOrdinaryDeleteNeverUnlinks() throws {
+        let t = try TempCollection(), c = t.collection
+        let kept = Meme(kind: .image), copy = Meme(kind: .image)
+        for post in [kept, copy] { try c.memes.insert(post) }
+        try c.deleteDuplicates([copy.id], keeping: kept.id, kind: .contains)
+        let original = try #require(try c.memes.relations(of: kept.id).first)
+        #expect(original.kind == .contains)
+        try c.memes.removeRelation(from: kept.id, to: copy.id, kind: .contains)
+        try c.memes.addRelation(original)
+        _ = try c.undoLast()
+        #expect(try c.memes.relations(of: kept.id) == [original])
+        try c.deleteMemes([copy.id])
+        _ = try c.undoLast()
+        #expect(try c.memes.relations(of: kept.id) == [original])
+    }
+
+    @Test func undoCropSyncsBothRestorationAndUnlink() throws {
+        let t = try TempCollection(), c = t.collection, peer = try TempCollection()
+        let kept = Meme(kind: .image), crop = Meme(kind: .image)
+        for post in [kept, crop] { try c.memes.insert(post) }
+        let receiver = OpApplier(collection: peer.collection)
+        try c.deleteDuplicates([crop.id], keeping: kept.id, kind: .contains)
+        #expect(try receiver.apply(c.oplog.allOps()).failed == 0)
+        #expect(try peer.collection.memes.count() == 1)
+        #expect(try peer.collection.memes.relations(of: kept.id).map(\.kind) == [.contains])
+        _ = try c.undoLast()
+        #expect(try receiver.apply(c.oplog.allOps()).failed == 0)
+        #expect(try peer.collection.memes.count() == 2)
+        #expect(try peer.collection.memes.relations(of: kept.id).isEmpty)
+    }
+
+    @Test func duplicateDeletionAndUndoRollBackTogetherWithRelationsAndSync() throws {
+        let t = try TempCollection(), c = t.collection
+        let kept = Meme(kind: .image), copy = Meme(kind: .image)
+        for post in [kept, copy] { try c.memes.insert(post) }
+        let before = try c.oplog.count()
+        #expect(throws: CollectionError.self) {
+            try c.deleteDuplicates([copy.id, MemeID("missing")], keeping: kept.id)
+        }
+        #expect(try c.memes.count() == 2)
+        #expect(try c.memes.relations(of: kept.id).isEmpty)
+        #expect(try c.oplog.count() == before)
+        #expect(try c.undo.lastUndoable() == nil)
+        try c.deleteDuplicates([copy.id], keeping: kept.id)
+        let after = try c.oplog.count()
+        try c.db.exec("""
+            CREATE TEMP TRIGGER reject_unlink BEFORE UPDATE OF deleted_at ON relation
+            BEGIN SELECT RAISE(ABORT, 'reject unlink'); END
+            """)
+        #expect(throws: (any Error).self) { try c.undoLast() }
+        #expect(try c.memes.count() == 1)
+        #expect(try c.memes.relations(of: kept.id).count == 1)
+        #expect(try c.oplog.count() == after)
+        #expect(try c.undo.lastUndoable() != nil)
+    }
 }

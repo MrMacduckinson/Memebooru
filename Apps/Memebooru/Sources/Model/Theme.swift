@@ -277,6 +277,7 @@ struct Field: View {
         VStack(alignment: .leading, spacing: Space.xs) {
             Text(title).zfont(12, .bold).foregroundStyle(Theme.text)
             TextField("", text: $text, axis: .vertical).lineLimit(lines...).textFieldStyle(.plain).zfont(13)
+                .focusedValue(\.editingText, true)
                 .foregroundStyle(tint)
                 .focused($focused)
                 .fieldChrome(focused: focused)

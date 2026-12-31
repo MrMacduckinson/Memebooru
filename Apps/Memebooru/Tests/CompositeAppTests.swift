@@ -144,6 +144,7 @@ import MemebooruCore
 
     @Test func failedDeletionLeavesNoLinksOrPartialUpdates() async throws {
         let f = try AppFixture(); defer { f.tearDown() }
+        f.library.go(.duplicates)
         let cluster = try await scan(f)
         let l = f.library, c = f.collection
         let first = cluster.members[0]
@@ -163,8 +164,14 @@ import MemebooruCore
         #expect(l.errorMessage == nil && l.duplicateClusters.isEmpty)
         #expect(try c.memes.count() == 1)
         #expect(try c.memes.relations(of: first).count == 2)
+        let batch = try #require(try c.undo.lastUndoable())
+        let previews = l.undoEntries(of: batch.id)
+        #expect(Set(previews.compactMap { $0.meme?.id }) == Set(cluster.members.dropFirst()))
         l.undoLast()
         #expect(try c.memes.count() == 3)
+        #expect(try c.memes.relations(of: first).isEmpty)
+        try await f.eventually("scan after undo") { l.busy == nil }
+        #expect(Set(l.duplicateClusters.first?.members ?? []) == Set(cluster.members))
     }
 
     @Test func missingFilesAndFailedScansAreReported() async throws {

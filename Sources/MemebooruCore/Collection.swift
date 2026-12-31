@@ -197,13 +197,35 @@ public final class Collection: @unchecked Sendable {
     /// Soft-delete memes; reversible via `undoLast`.
     @discardableResult
     public func deleteMemes(_ ids: [MemeID], label: String? = nil) throws -> String {
+        try deleteMemes(ids, label: label) { batch, id in
+            try undo.record(batch, op: "delete_meme", data: id.rawValue)
+        }
+    }
+
+    /// Keep the original and make each deletion reversible together with its new relation.
+    @discardableResult
+    public func deleteDuplicates(_ ids: [MemeID], keeping kept: MemeID, kind: Relation.Kind = .duplicate,
+                                 label: String? = nil) throws -> String {
+        guard kind == .duplicate || kind == .contains, !ids.contains(kept), Set(ids).count == ids.count else {
+            throw CollectionError("Invalid duplicate selection.")
+        }
+        return try deleteMemes(ids, label: label) { batch, id in
+            guard let original = try memes.get(kept), original.deletedAt == nil,
+                  let copy = try memes.get(id), copy.deletedAt == nil else {
+                throw CollectionError("A selected post is no longer available.")
+            }
+            try undo.recordDuplicate(batch, kept: kept, removed: id, kind: kind)
+        }
+    }
+
+    private func deleteMemes(_ ids: [MemeID], label: String?, record: (Int64, MemeID) throws -> Void) throws -> String {
         guard !ids.isEmpty else { return "Nothing to delete" }
         let summary = label ?? "Deleted \(ids.count) meme\(ids.count == 1 ? "" : "s")"
         try db.transaction {
             let batch = try undo.begin(kind: "delete", summary: summary)
             for id in ids {
+                try record(batch, id)
                 try memes.delete(id)
-                try undo.record(batch, op: "delete_meme", data: id.rawValue)
             }
             try undo.finish(batch)
         }

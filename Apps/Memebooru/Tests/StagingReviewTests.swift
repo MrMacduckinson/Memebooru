@@ -107,6 +107,100 @@ final class AppFixture {
 
 @MainActor
 @Suite(.serialized) struct StagingReviewTests {
+    @Test func saveChangesKeepsTheDraftAndThePostAboveItOpen() throws {
+        let f = try AppFixture(); defer { f.tearDown() }
+        let item = try f.text("draft"), post = Meme(kind: .text)
+        try f.collection.memes.insert(post)
+        let l = f.library
+        l.go(.staging)
+        l.openStaged = item.id
+        let draft = try #require(l.stagingEditor)
+        #expect(!l.hasPendingChanges)
+        draft.context = "draft note"
+        #expect(l.hasPendingChanges)
+        l.openDetail(post.id)
+        let page = try #require(l.detailStack.last)
+        page.editingTags = true
+        page.general = "sunset"
+        page.context = "post note"
+        #expect(l.savePendingChanges())
+        #expect(!l.hasPendingChanges && page.editingTags)
+        #expect(l.stagingEditor === draft && l.detailStack.last === page)
+        #expect(try f.staging.get(item.id)?.context == "draft note")
+        #expect(try f.collection.memes.get(post.id)?.context == "post note")
+        #expect(l.tags(of: post.id).map(\.name) == ["sunset"])
+        draft.meta = "-invalid"
+        page.verbatim = "second edit"
+        #expect(!l.savePendingChanges())
+        #expect(l.hasPendingChanges && draft.meta == "-invalid")
+        #expect(try f.collection.memes.get(post.id)?.textVerbatim == "second edit")
+        draft.revert()
+        #expect(!l.hasPendingChanges && draft.context == "draft note")
+        #expect(l.savePendingChanges())
+    }
+
+    @Test func savingAListRowKeepsEditingAndRevertUsesTheLastSave() throws {
+        let f = try AppFixture(); defer { f.tearDown() }
+        let item = try f.text("text")
+        let l = f.library
+        l.go(.staging)
+        l.stagingGrid = false
+        l.toggleStagedRow(item)
+        let draft = try #require(l.stagingEditor)
+        draft.general = "Cat cat"
+        draft.context = "first"
+        #expect(l.savePendingChanges())
+        #expect(l.stagingEditor === draft && !l.hasPendingChanges)
+        #expect(try f.staging.get(item.id)?.userTags == ["cat"])
+        draft.verbatim = "new text"
+        draft.general = "-invalid"
+        #expect(!l.savePendingChanges())
+        #expect(draft.changed && l.errorMessage != nil)
+        draft.revert()
+        #expect(!draft.changed && draft.general == "cat")
+        #expect(draft.context == "first" && draft.verbatim != "new text")
+        #expect(try f.collection.memes.count() == 0)
+    }
+
+    #if os(macOS)
+    @Test func editingShortcutsGoToTheActiveTextView() {
+        let text = NSTextView(frame: NSRect(x: 0, y: 0, width: 220, height: 100))
+        text.string = "draft\nkeep these notes"
+        text.setSelectedRange(NSRange(location: 12, length: 0))
+        #expect(StagedDetailView.handleTextShortcut(.leftArrow, responder: text))
+        #expect(text.selectedRange().location == 6)
+        #expect(StagedDetailView.handleTextShortcut(.rightArrow, responder: text))
+        #expect(text.selectedRange().location == text.string.utf16.count)
+        #expect(StagedDetailView.handleTextShortcut(.delete, responder: text))
+        #expect(text.string == "draft\n")
+        #expect(!StagedDetailView.handleTextShortcut(.delete, responder: nil))
+    }
+
+    @Test func quittingRequiresEveryEditorToSave() throws {
+        let f = try AppFixture(); defer { f.tearDown() }
+        let item = try f.text("staged"), post = Meme(kind: .text)
+        try f.collection.memes.insert(post)
+        let l = f.library
+        let delegate = AppDelegate()
+        delegate.library = l
+        l.go(.staging)
+        l.openStaged = item.id
+        l.stagingEditor?.context = "keep draft"
+        l.openDetail(post.id)
+        let page = try #require(l.detailStack.last)
+        page.context = "typed"
+        page.general = "-invalid"
+        #expect(delegate.applicationShouldTerminate(.shared) == .terminateCancel)
+        #expect(page.changed && page.context == "typed")
+        #expect(try f.collection.memes.get(post.id)?.context == nil)
+        #expect(try f.staging.get(item.id)?.context == "keep draft")
+        page.general = "fixed"
+        #expect(delegate.applicationShouldTerminate(.shared) == .terminateNow)
+        #expect(try f.collection.memes.get(post.id)?.context == "typed")
+        #expect(!l.hasPendingChanges)
+    }
+    #endif
+
     @Test func undoDiscardRestoresTheLastEditsFromBothDraftEditors() throws {
         let f = try AppFixture(); defer { f.tearDown() }
         let l = f.library, a = try f.text("a"), b = try f.text("b")

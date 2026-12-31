@@ -1,6 +1,10 @@
 import SwiftUI
 import MemebooruCore
 
+extension FocusedValues {
+    @Entry var editingText: Bool?
+}
+
 // MARK: - Grid cell
 
 /// A staged item in the Staging grid: the same cell as a post's in Posts.
@@ -172,6 +176,7 @@ extension Library {
 /// Committing or discarding goes straight on to the next item, so a long import is reviewed in one pass.
 struct StagedDetailView: View {
     @Environment(Library.self) private var library
+    @FocusedValue(\.editingText) private var editingText
     @Environment(\.zoom) private var zoom
     @Environment(\.archiveLayout) private var layout
     let item: StagedItem
@@ -196,7 +201,7 @@ struct StagedDetailView: View {
             }
         }
         .pageBackground()
-        .background { shortcuts(item) }
+        .background { if library.detailStack.isEmpty { shortcuts(item) } }
     }
 
     private func columns(_ item: StagedItem, _ geo: GeometryProxy) -> some View {
@@ -229,13 +234,22 @@ struct StagedDetailView: View {
     // MARK: Main column
 
     private func breadcrumb(_ item: StagedItem) -> some View {
-        HStack(spacing: Space.xs) {
+        FlowLayout(spacing: Space.xs, lineSpacing: Space.s) {
             LinkText(text: "← Staging", size: 14, weight: .bold) { if save(item) != nil { library.popDetail() } }.accessibilityIdentifier("stagedBack")
             Text("/").zfont(12).foregroundStyle(Theme.faint)
             LinkText(text: item.kind.categoryName, size: 12) { if save(item) != nil { library.stagingKind = item.kind; library.popDetail() } }
             if let n = library.shownStaged.firstIndex(where: { $0.id == item.id }) {
                 Text("· \(n + 1) of \(library.shownStaged.count)").zfont(12).foregroundStyle(Theme.muted)
                     .accessibilityIdentifier("stagedPosition")
+            }
+            if editor.changed {
+                HStack(spacing: Space.m) {
+                    LinkText(text: "Save changes", size: 12, weight: .bold) { save(item) }
+                        .accessibilityIdentifier("saveDraftChanges")
+                    LinkText(text: "Revert", color: Theme.muted, size: 12) { editor.revert() }
+                        .accessibilityIdentifier("revertDraftChanges")
+                }
+                .padding(.horizontal, Space.xs)
             }
         }
     }
@@ -267,6 +281,7 @@ struct StagedDetailView: View {
             if let url { MediaPlayer(url: url, isAudio: true).id(item.sha256) }
         case .text, .article:
             TextField("", text: $editor.verbatim, axis: .vertical)
+                .focusedValue(\.editingText, true)
                 .accessibilityIdentifier("stagedText")
                 .lineLimit(1...).textFieldStyle(.plain).zfont(17).lineSpacing(4)
                 .foregroundStyle(Theme.text)
@@ -452,7 +467,8 @@ struct StagedDetailView: View {
             .padding(.leading, Space.l)   // icons line up with the Commit icon inside the button above
 
             #if os(macOS)
-            Text("⌘↩ commit · ⌘⌫ discard · ⌘← ⌘→ previous / next").zfont(11).foregroundStyle(Theme.muted)
+            Text(editingText == true ? "⌘S save changes · ⌘↩ commit" : "⌘↩ commit · ⌘⌫ discard · ⌘← ⌘→ previous / next")
+                .zfont(11).foregroundStyle(Theme.muted)
             #endif
         }
     }
@@ -470,12 +486,36 @@ struct StagedDetailView: View {
     private func shortcuts(_ item: StagedItem) -> some View {
         ZStack {
             Button("") { if let saved = save(item) { library.commitAndAdvance(saved) } }.keyboardShortcut(.return, modifiers: .command)
-            Button("") { library.discardAndAdvance(item) }.keyboardShortcut(.delete, modifiers: .command)
-            Button("") { go(item, -1) }.keyboardShortcut(.leftArrow, modifiers: .command)
-            Button("") { go(item, 1) }.keyboardShortcut(.rightArrow, modifiers: .command)
+            if editingText != true {
+                Button("") {
+                    if !Self.handleTextShortcut(.delete) { library.discardAndAdvance(item) }
+                }.keyboardShortcut(.delete, modifiers: .command)
+                Button("") {
+                    if !Self.handleTextShortcut(.leftArrow) { go(item, -1) }
+                }.keyboardShortcut(.leftArrow, modifiers: .command)
+                Button("") {
+                    if !Self.handleTextShortcut(.rightArrow) { go(item, 1) }
+                }.keyboardShortcut(.rightArrow, modifiers: .command)
+            }
         }
         .opacity(0).frame(width: 0, height: 0).allowsHitTesting(false).accessibilityHidden(true)
     }
+
+    /// AppKit field editors can own the keystroke before SwiftUI updates its focused values.
+    #if os(macOS)
+    static func handleTextShortcut(_ key: KeyEquivalent, responder: NSResponder? = NSApp.keyWindow?.firstResponder) -> Bool {
+        guard let text = responder as? NSTextView, text.isEditable else { return false }
+        switch key {
+        case .delete: text.deleteToBeginningOfLine(nil)
+        case .leftArrow: text.moveToBeginningOfLine(nil)
+        case .rightArrow: text.moveToEndOfLine(nil)
+        default: return false
+        }
+        return true
+    }
+    #else
+    private static func handleTextShortcut(_ key: KeyEquivalent) -> Bool { false }
+    #endif
 
     private func details(_ item: StagedItem) -> some View {
         FileDetails {

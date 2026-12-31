@@ -56,6 +56,13 @@ final class StagingEditor {
         context = item.context ?? ""
     }
 
+    var changed: Bool {
+        general != saved.userTags.joined(separator: " ") || meta != saved.suggestedTags.joined(separator: " ") ||
+        text != (saved.textExact ?? "") || verbatim != (saved.textVerbatim ?? "") || context != (saved.context ?? "")
+    }
+
+    func revert() { refresh(saved) }
+
     /// Apply only the fields edited here. Other fields may have changed since the page opened.
     func applying(to item: StagedItem) throws -> StagedItem {
         var copy = item
@@ -283,7 +290,7 @@ final class Library {
 
     func openLastOrDefault() {
         // Unit tests run inside the app: they open their own throwaway collections, never the real one.
-        guard !UITesting.unitTests else { return }
+        guard collection == nil, !UITesting.unitTests else { return }
         defer { applyLaunchArguments() }
         // UI tests: their own throwaway collection, never remembered as the one to open next time.
         if let url = UITesting.collection {
@@ -481,6 +488,20 @@ final class Library {
         if s == .staging { reloadStaging() }
         if s == .history { reloadUndoHistory() }
         return true
+    }
+
+    var hasPendingChanges: Bool {
+        detailStack.last?.changed == true || stagingEditor?.changed == true
+    }
+
+    /// A post may cover a draft. Save the two independently, without dismissing either editor.
+    @discardableResult
+    func savePendingChanges() -> Bool {
+        let editingTags = detailStack.last?.editingTags == true
+        let postSaved = savePost()
+        if editingTags { detailStack.last?.editingTags = true }
+        let draftSaved = stagingEditor?.changed != true || finishStagedEditing(keepOpen: true)
+        return postSaved && draftSaved
     }
 
     /// A failed save keeps the page and its input intact so the user can correct it.
@@ -761,6 +782,7 @@ final class Library {
             if let editor = stagingEditor, let item = stagedItems.first(where: { $0.id == editor.id }) {
                 editor.refresh(item)
             }
+            if section == .duplicates { scanDuplicates() }
         } catch { errorMessage = "\(error)" }
     }
 
@@ -1037,7 +1059,12 @@ final class Library {
     @discardableResult
     func finishStagedEditing(keepOpen: Bool = false) -> Bool {
         guard let editor = stagingEditor else { return true }
-        if let item = stagedItems.first(where: { $0.id == editor.id }), saveStagedEditor(item) == nil { return false }
+        if let item = stagedItems.first(where: { $0.id == editor.id }) {
+            guard saveStagedEditor(item) != nil else { return false }
+        } else if editor.changed {
+            errorMessage = "The draft is no longer available."
+            return false
+        }
         if !keepOpen { stagingEditor = nil }
         return true
     }
@@ -1212,31 +1239,72 @@ final class Library {
         }
     }
 
-    /// iOS: a finished export waiting to be handed to the share sheet.
-    var sharedExport: SharedFile?
-    struct SharedFile: Identifiable { let url: URL; var id: String { url.path } }
+    enum Export: Sendable {
+        case file(Asset)
+        case convert(MemeID, MediaFormat)
 
-    /// iOS has no save panel: export into a temporary folder, then offer it through the share sheet.
-    func exportForSharing(_ id: MemeID, as choice: ExportChoice) {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("export-\(UUID().uuidString)", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        export(id, as: choice, to: dir) { url in self.sharedExport = SharedFile(url: url) }
+        var ext: String {
+            switch self {
+            case .file(let asset): asset.ext.lowercased()
+            case .convert(_, let format): format.ext
+            }
+        }
+
+        func write(to url: URL, in collection: Collection, analyzer: MediaAnalyzer) throws {
+            // The core can change the suffix or name a file inside a directory. Only the exact
+            // file approved in the save panel may be replaced.
+            guard url.isFileURL, !ext.isEmpty, url.pathExtension.lowercased() == ext else {
+                throw CollectionError("Choose a filename ending in .\(ext).")
+            }
+            var directory: ObjCBool = false
+            if FileManager.default.fileExists(atPath: url.path, isDirectory: &directory), directory.boolValue {
+                throw CollectionError("Choose a file instead of a folder.")
+            }
+            switch self {
+            case .file(let asset): try collection.exportFile(asset, to: url)
+            case .convert(let id, let format): try collection.export(id, as: .format(format), to: url, analyzer: analyzer)
+            }
+        }
     }
 
-    /// Writes an exported copy to `url` (never stored in the collection).
-    func export(_ id: MemeID, as choice: ExportChoice, to url: URL, then: (@MainActor (URL) -> Void)? = nil) {
-        guard let c = collection else { return }
-        if case .format(let f) = choice { busy = "Exporting as \(f.label)…" } else { busy = "Exporting…" }
+    /// Only temporary copies created here belong to the share sheet.
+    var sharedExport: SharedFile?
+    struct SharedFile: Identifiable, Sendable {
+        let url: URL
+        var id: String { url.path }
+
+        init(name: String) throws {
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent("export-\(UUID())", isDirectory: true)
+            guard !name.contains("/"), !name.contains("\0"), !["", ".", ".."].contains(name) else {
+                throw CollectionError("Invalid export name.")
+            }
+            url = dir.appendingPathComponent(name, isDirectory: false)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        }
+
+        func remove() {
+            unlink(url.path)
+            rmdir(url.deletingLastPathComponent().path)   // only if empty
+        }
+    }
+
+    func export(_ item: Export, to url: URL, sharing file: SharedFile? = nil) {
+        guard let c = collection, busy == nil else {
+            file?.remove()
+            errorMessage = "Export is unavailable right now."
+            return
+        }
+        if case .convert(_, let format) = item { busy = "Exporting as \(format.label)…" } else { busy = "Exporting…" }
         let analyzer = analyzer
-        Task.detached {
-            let result = Result { try c.export(id, as: choice, to: url, analyzer: analyzer) }
-            await MainActor.run {
-                self.busy = nil
-                switch result {
-                case .success(let out):
-                    if let then { then(out) } else { self.notice = "Exported \(out.lastPathComponent)"; self.noticeAction = nil }
-                case .failure(let e): self.errorMessage = "\(e)"
-                }
+        Task {
+            let result = await MediaLoader.run { Result { try item.write(to: url, in: c, analyzer: analyzer) } }
+            busy = nil
+            switch result {
+            case .success:
+                if let file { sharedExport = file } else { notice = "Exported \(url.lastPathComponent)"; noticeAction = nil }
+            case .failure(let error):
+                file?.remove()
+                errorMessage = "\(error)"
             }
         }
     }
@@ -1375,7 +1443,7 @@ final class Library {
     }
 
     private func reviewDuplicates(_ ids: [MemeID], current: Bool, removing removed: [MemeID] = [],
-                                  action: (Collection) throws -> Void) {
+                                  action: (Collection) throws -> String?) {
         guard let c = collection, busy == nil else { return }
         let stale = CollectionError("These posts have changed or are unavailable. Scan the collection again.")
         guard current else { errorMessage = stale.description; return }
@@ -1386,8 +1454,7 @@ final class Library {
                           let file = try c.memes.primaryAsset(of: id), scannedFiles[id] == file.sha256,
                           c.media.exists(sha256: file.sha256, ext: file.ext) else { throw stale }
                 }
-                try action(c)
-                return removed.isEmpty ? nil : try c.deleteMemes(removed)
+                return try action(c)
             }
             let gone = Set(removed)
             duplicateClusters.removeAll { $0.members == ids || !gone.isDisjoint(with: $0.members) }
@@ -1405,7 +1472,9 @@ final class Library {
     func markContains(_ vm: ContainmentVM, deleteCrop: Bool = false) {
         let a = vm.container.id, b = vm.contained.id
         reviewDuplicates([a, b], current: containments.contains { $0.id == vm.id }, removing: deleteCrop ? [b] : []) {
+            if deleteCrop { return try $0.deleteDuplicates([b], keeping: a, kind: .contains) }
             try $0.memes.addRelation(Relation(from: a, to: b, kind: .contains))
+            return nil
         }
     }
 
@@ -1415,25 +1484,28 @@ final class Library {
         let a = vm.container.id, b = vm.contained.id
         reviewDuplicates([a, b], current: containments.contains { $0.id == vm.id }) {
             try DuplicateScanner(collection: $0).dismiss(a, b)
+            return nil
         }
     }
 
     func keep(_ id: MemeID, in cluster: DuplicateCluster) {
         let others = cluster.members.filter { $0 != id }
         reviewDuplicates(cluster.members, current: cluster.members.contains(id) && duplicateClusters.contains(cluster), removing: others) { c in
-            for other in others { try c.memes.addRelation(Relation(from: id, to: other, kind: .duplicate)) }
+            try c.deleteDuplicates(others, keeping: id)
         }
     }
 
     func markVariants(_ cluster: DuplicateCluster) {
         reviewDuplicates(cluster.members, current: duplicateClusters.contains(cluster)) {
             try DuplicateScanner(collection: $0).markVariants(cluster, memes: $0.memes)
+            return nil
         }
     }
 
     func dismiss(_ cluster: DuplicateCluster) {
         reviewDuplicates(cluster.members, current: duplicateClusters.contains(cluster)) {
             try DuplicateScanner(collection: $0).dismiss(cluster)
+            return nil
         }
     }
 

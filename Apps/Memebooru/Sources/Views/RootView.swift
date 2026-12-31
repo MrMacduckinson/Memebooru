@@ -6,6 +6,9 @@ import UniformTypeIdentifiers
 /// the page on the right. Detail pages open over the right side only, so the browse column stays put.
 struct RootView: View {
     @Environment(Library.self) private var library
+    #if os(macOS)
+    @Environment(\.openWindow) private var openWindow
+    #endif
     @State private var drawerOpen = false
 
     var body: some View {
@@ -34,6 +37,10 @@ struct RootView: View {
         }
         #if os(macOS)
         .frame(minWidth: 480, minHeight: 360)
+        .onDisappear {
+            // The shared library keeps the editor alive. Reopen on error so its input stays accessible.
+            if !library.savePendingChanges() { openWindow(id: "library") }
+        }
         .ignoresSafeArea(.container, edges: .top)   // the header IS the title bar (traffic lights sit in it)
         #endif
         .onAppear { if UserDefaults.standard.bool(forKey: "openDrawer") { drawerOpen = true } }   // debug: -openDrawer YES
@@ -68,7 +75,7 @@ struct RootView: View {
             XLoginView { session in library.setXSession(session) }
         }
         #if os(iOS)
-        .sheet(item: $lib.sharedExport) { file in ActivityView(items: [file.url]) }
+        .sheet(item: $lib.sharedExport) { file in ActivityView(file: file) }
         #endif
     }
 
@@ -358,6 +365,7 @@ struct BrowseSidebar: View {
                 Text(String(popular.count)).zfont(10).foregroundStyle(Theme.muted)
             }
             TextField("", text: $tagFilter, prompt: Text("Find a tag…").foregroundStyle(Theme.faint))
+                .focusedValue(\.editingText, true)
                 .textFieldStyle(.plain).zfont(12).focused($filtering)
                 .accessibilityLabel("Find a tag").accessibilityIdentifier("sidebarTagFilter")
                 .fieldChrome(focused: filtering, height: layout.drawer ? 36 : 28, fill: Theme.paper)
@@ -591,6 +599,7 @@ struct SearchBox: View {
         let shortPrompt = (layout.compact ? layout.width - 2 * layout.gutter : layout.searchWidth) < 225 * zoom
         HStack(spacing: 0) {
             TextField("", text: $lib.typedQuery, prompt: Text(shortPrompt ? "Tags" : "tags, \"text\", -exclude").foregroundStyle(Color(hex: 0x374B40)))
+                .focusedValue(\.editingText, true)
                 .textFieldStyle(.plain).zfont(layout.compact ? 14 : 12).foregroundStyle(Color(hex: 0x263D33)).focused($focused)
                 .accessibilityLabel("Search posts").accessibilityIdentifier("searchField")
                 .onSubmit { library.go(.gallery); focused = false }

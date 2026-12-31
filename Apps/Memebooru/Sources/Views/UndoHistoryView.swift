@@ -142,7 +142,7 @@ private struct UndoBatchRow: View {
 
             Text(name(item)).zfont(11).foregroundStyle(Theme.text).lineLimit(1).frame(width: side, alignment: .leading)
 
-            let restore = item.entry.op == "delete_meme" || item.entry.op == "stage_removed"
+            let restore = ["delete_meme", "delete_duplicate", "stage_removed"].contains(item.entry.op)
             if batch.undone || item.entry.undone {
                 Text(restore ? "restored" : "undone").zfont(11).foregroundStyle(Theme.meta)
             } else {

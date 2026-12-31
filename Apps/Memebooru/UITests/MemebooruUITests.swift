@@ -280,10 +280,54 @@ final class MemebooruUITests: XCTestCase {
         let tags = app.textFields.matching(identifier: "row.tags").firstMatch
         XCTAssertTrue(tags.waitForExistence(timeout: 3))
         type("sunny", into: tags)
+        XCTAssertTrue(el("row.revert").waitForExistence(timeout: 3))
+        app.typeKey("s", modifierFlags: .command)
+        waitGone(el("row.revert"), "Save clears the pending change without closing the row")
+        XCTAssertTrue(tags.exists)
+        type("temporary", into: tags, replacing: true)
+        el("row.revert").click()
+        XCTAssertEqual(text(tags), "sunny")
         el("layout.grid").click()
         type("sunny", into: el("stagingFilter"))
         waitText("pageSubtitle", "1 of 2")
         XCTAssertTrue(stagedCell("sample").exists)
+    }
+
+    func testEditingShortcutsDoNotDiscardTheOpenDraft() throws {
+        launch(try SeededCollection.make { s in
+            try s.text("first")
+            try s.text("second")
+        })
+        goToStaging()
+        stagedCell("first").click()
+        let body = el("stagedText")
+        XCTAssertTrue(body.waitForExistence(timeout: 3))
+        type("temporary", into: body, replacing: true)
+        key(.leftArrow)
+        key(.rightArrow)
+        key(.delete)
+        waitText("stagedPosition", "· 1 of 2")
+        XCTAssertTrue(el("revertDraftChanges").exists)
+        el("revertDraftChanges").click()
+        XCTAssertEqual(text(body), "first")
+        XCTAssertFalse(el("undoLabel").exists)
+    }
+
+    func testClosingTheWindowPersistsTheDraft() throws {
+        let collection = try SeededCollection.make { s in try s.text("before") }
+        launch(collection)
+        goToStaging()
+        stagedCell("before").click()
+        let body = el("stagedText")
+        XCTAssertTrue(body.waitForExistence(timeout: 3))
+        type("after", into: body, replacing: true)
+        XCTAssertTrue(el("saveDraftChanges").exists)
+        app.windows.firstMatch.buttons[XCUIIdentifierCloseWindow].click()
+        waitGone(app.windows.firstMatch, "edited window closed")
+        app.terminate()
+        launch(collection)
+        goToStaging()
+        XCTAssertTrue(stagedCell("after").waitForExistence(timeout: 3))
     }
 
     func testCompactStagingKeepsRowActionsInsideWindow() throws {

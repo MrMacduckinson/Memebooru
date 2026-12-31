@@ -324,7 +324,14 @@ struct StagedRow: View {
                     Field(title: "Text", text: $fields.text, onCommit: { library.saveStagedEditor(item) })
                     Field(title: "Verbatim", text: $fields.verbatim, onCommit: { library.saveStagedEditor(item) })
                     Field(title: "Context", text: $fields.context, lines: 3, onCommit: { library.saveStagedEditor(item) })
-                    HStack { Spacer(); GlassButton(title: "Save", prominent: true) { toggle() }.accessibilityIdentifier("row.save") }.frame(maxWidth: Theme.fieldMaxWidth)
+                    HStack(spacing: Space.m) {
+                        Spacer()
+                        if fields.changed {
+                            LinkText(text: "Revert", color: Theme.muted, size: 12) { fields.revert() }
+                                .accessibilityIdentifier("row.revert")
+                        }
+                        GlassButton(title: "Save", prominent: true) { toggle() }.accessibilityIdentifier("row.save")
+                    }.frame(maxWidth: Theme.fieldMaxWidth)
                 }
                 .padding(.leading, compact || item.kind == .tweet ? 0 : thumbSide + Space.l)   // editor lines up with the text column
             }

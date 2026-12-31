@@ -8,6 +8,62 @@ import MemebooruCore
 /// Cropping the way the editor sheet does it.
 @MainActor
 @Suite(.serialized) struct EditAppTests {
+    @Test func exportsOnlyReplaceTheConfirmedFile() throws {
+        let f = try AppFixture(); defer { f.tearDown() }
+        let item = try f.picture("a.png")
+        let meme = try f.staging.commit(item.id)
+        let a = try #require(f.library.primaryAsset(of: meme.id))
+        let file = Library.Export.file(a)
+        let convert = Library.Export.convert(meme.id, .png)
+        let dir = f.dir.deletingLastPathComponent()
+        let previous = dir.appendingPathComponent("keep.png")
+        let wrong = dir.appendingPathComponent("keep.jpeg")
+        let bytes = Data("previous".utf8)
+        try bytes.write(to: previous)
+        let folder = dir.appendingPathComponent("folder.png")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        for choice in [file, convert] {
+            #expect(throws: CollectionError.self) { try choice.write(to: wrong, in: f.collection, analyzer: f.library.analyzer) }
+            #expect(throws: CollectionError.self) { try choice.write(to: folder, in: f.collection, analyzer: f.library.analyzer) }
+        }
+        #expect(try Data(contentsOf: previous) == bytes)
+        let out = dir.appendingPathComponent("out.PNG")
+        try convert.write(to: out, in: f.collection, analyzer: f.library.analyzer)
+        #expect(try MediaStore.sha256(of: out) == a.sha256)
+        try file.write(to: previous, in: f.collection, analyzer: f.library.analyzer)
+        #expect(try MediaStore.sha256(of: previous) == a.sha256)
+        try bytes.write(to: previous)
+        try f.collection.media.remove(sha256: a.sha256, ext: a.ext)
+        #expect(throws: (any Error).self) { try file.write(to: previous, in: f.collection, analyzer: f.library.analyzer) }
+        #expect(try Data(contentsOf: previous) == bytes)
+    }
+
+    @Test func sharedRenderCleansUpOnFailureAndAfterSharing() async throws {
+        let f = try AppFixture(); defer { f.tearDown() }
+        let l = f.library
+        let data = Data("render".utf8)
+        let blob = try f.collection.media.put(data: data, ext: "jpg")
+        let a = Asset(memeID: MemeID(), role: .render, sha256: blob.sha256, ext: "jpg", mime: "image/jpeg", bytes: blob.bytes)
+        #expect(throws: CollectionError.self) { try Library.SharedFile(name: "../tweet.jpg") }
+        let file = try Library.SharedFile(name: "tweet.jpg")
+        defer { file.remove() }
+        l.export(.file(a), to: file.url, sharing: file)
+        try await f.eventually("share sheet ready") { l.sharedExport?.url == file.url }
+        #expect(try Data(contentsOf: file.url) == data)
+        file.remove()
+        l.sharedExport = nil
+        #expect(!FileManager.default.fileExists(atPath: file.url.deletingLastPathComponent().path))
+        #expect(try Data(contentsOf: blob.url) == data)
+
+        let failed = try Library.SharedFile(name: "tweet.jpg")
+        defer { failed.remove() }
+        try FileManager.default.removeItem(at: blob.url)
+        l.export(.file(a), to: failed.url, sharing: failed)
+        try await f.eventually("export failure") { l.busy == nil }
+        #expect(l.errorMessage != nil && l.sharedExport == nil)
+        #expect(!FileManager.default.fileExists(atPath: failed.url.deletingLastPathComponent().path))
+    }
+
     /// A picture with a plain 10-px margin round a checkerboard.
     private func framed(_ f: AppFixture) throws -> StagedItem {
         let w = 80, h = 60

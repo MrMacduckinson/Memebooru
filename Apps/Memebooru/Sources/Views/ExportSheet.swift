@@ -1,11 +1,15 @@
 import SwiftUI
 import MemebooruCore
+#if os(macOS)
+import UniformTypeIdentifiers
+#endif
 
 /// Export a meme: as stored, as its kept original, or converted to any format that makes sense for its
 /// kind. Nothing here is saved back into the collection.
 struct ExportSheet: View {
     @Environment(Library.self) private var library
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.zoom) private var zoom
     let meme: Meme
     @State private var choice: ExportChoice = .stored
     @State private var initialised = false
@@ -13,7 +17,11 @@ struct ExportSheet: View {
     private var primary: Asset? { library.formats(of: meme.id).primary }
     private var original: Asset? { library.formats(of: meme.id).original }
     private var uncommonOnly: Bool { primary.map { $0.compatibility(kind: meme.kind) == .uncommon && $0.sourceLabel == nil } ?? false }
-    private var popularTarget: MediaFormat? { primary.flatMap { FormatPolicy.popularTarget(kind: meme.kind, ext: $0.ext, codecs: $0.codecs) } }
+    private var popularTarget: MediaFormat? {
+        guard let p = primary, let target = FormatPolicy.popularTarget(kind: meme.kind, ext: p.ext, codecs: p.codecs),
+              formats.contains(target) else { return nil }
+        return target
+    }
     private var formats: [MediaFormat] {
         let hasAudio = primary.flatMap { MediaProbe(codecs: $0.codecs)?.audio } != nil || primary?.codecs == nil
         let converter = library.analyzer.converter
@@ -24,6 +32,16 @@ struct ExportSheet: View {
     }
 
     var body: some View {
+        #if os(macOS)
+        content.frame(width: 520)
+        #else
+        ScrollView { content.frame(maxWidth: 520, alignment: .leading) }
+            .scrollBounceBehavior(.basedOnSize)
+            .background(Theme.surface)
+        #endif
+    }
+
+    private var content: some View {
         VStack(alignment: .leading, spacing: Space.l) {
             Text("Export").dfont(22).foregroundStyle(Theme.text)
             if uncommonOnly, let p = primary {
@@ -32,7 +50,7 @@ struct ExportSheet: View {
                         Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 11)).foregroundStyle(Theme.warnInk)
                         Text("This meme is stored only in an uncommon format (\(p.formatLabel)).").zfont(12, .bold).foregroundStyle(Theme.warnInk)
                     }
-                    Text(popularTarget.map { "Convert it to \($0.label) before exporting? It's selected below." } ?? "Most apps may not open it.")
+                    Text(popularTarget.map { "For wider compatibility, choose \($0.label)." } ?? "Most apps may not open it.")
                         .zfont(12).foregroundStyle(Theme.text)
                 }
                 .padding(Space.m)
@@ -50,12 +68,12 @@ struct ExportSheet: View {
 
             if !formats.isEmpty {
                 SectionBlock("Convert to") {
-                    LazyVGrid(columns: [GridItem(.flexible(), alignment: .leading), GridItem(.flexible(), alignment: .leading)],
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 205 * zoom), alignment: .leading)],
                               alignment: .leading, spacing: Space.xs) {
                         ForEach(formats, id: \.self) { f in radio(.format(f), f.label, f.isPopular ? "popular" : nil) }
                     }
                 }
-                Text("A converted copy is only written where you save it — the collection keeps its files as they are.")
+                Text("Exporting a copy leaves the files in your collection unchanged.")
                     .zfont(11).foregroundStyle(Theme.muted)
             }
 
@@ -66,7 +84,6 @@ struct ExportSheet: View {
             }
         }
         .padding(Space.xl)
-        .frame(width: 520)
         .background(Theme.surface)
         .preferredColorScheme(.light)
         .onAppear {
@@ -78,43 +95,58 @@ struct ExportSheet: View {
 
     private func radio(_ value: ExportChoice, _ title: String, _ note: String?) -> some View {
         Button { choice = value } label: {
-            HStack(spacing: Space.s) {
+            HStack(alignment: .center, spacing: Space.s) {
                 ZStack {
                     Circle().fill(Theme.paper).frame(width: 14, height: 14)
                     Circle().stroke(choice == value ? Theme.link : Theme.buttonBorder).frame(width: 14, height: 14)
                     if choice == value { Circle().fill(Theme.link).frame(width: 7, height: 7) }
                 }
-                Text(title).zfont(12).foregroundStyle(Theme.text)
-                if let note { Text(note).zfont(10).foregroundStyle(note == "uncommon" ? Theme.warnInk : Theme.meta) }
+                FlowLayout(spacing: Space.s, lineSpacing: Space.xs) {
+                    Text(title).zfont(12).foregroundStyle(Theme.text)
+                    if let note { Text(note).zfont(10).foregroundStyle(note == "uncommon" ? Theme.warnInk : Theme.meta) }
+                }
             }
             .padding(.vertical, 3)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain).linkPointer()
-    }
-
-    private var suggestedName: String {
-        let base = (primary?.originalName).map { ($0 as NSString).deletingPathExtension } ?? meme.id.rawValue
-        let ext: String = switch choice {
-        case .stored: primary?.ext ?? "bin"
-        case .original: original?.ext ?? "bin"
-        case .format(let f): f.ext
-        }
-        return "\(base).\(ext)"
+        .accessibilityAddTraits(choice == value ? .isSelected : [])
     }
 
     private func save() {
+        let item: Library.Export
+        switch choice {
+        case .stored, .original:
+            guard let asset = choice == .original ? original : primary else {
+                dismiss()
+                library.errorMessage = "The selected file is no longer available."
+                return
+            }
+            item = .file(asset)
+        case .format(let format):
+            item = .convert(meme.id, format)
+        }
+        let base = primary?.originalName.map { ($0 as NSString).deletingPathExtension } ?? meme.id.rawValue
+        dismiss()
+        library.presentExport(item, name: base)
+    }
+}
+
+extension Library {
+    func presentExport(_ item: Export, name: String) {
+        let filename = name.replacingOccurrences(of: "/", with: "_") + "." + item.ext
         #if os(macOS)
         let panel = NSSavePanel()
-        panel.nameFieldStringValue = suggestedName
+        if let type = UTType(filenameExtension: item.ext) { panel.allowedContentTypes = [type] }
+        panel.nameFieldStringValue = filename
         panel.canCreateDirectories = true
-        let choice = choice, id = meme.id
-        dismiss()
-        if panel.runModal() == .OK, let url = panel.url { library.export(id, as: choice, to: url) }
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        export(item, to: url)
         #else
-        let choice = choice, id = meme.id
-        dismiss()
-        library.exportForSharing(id, as: choice)
+        do {
+            let file = try SharedFile(name: filename)
+            export(item, to: file.url, sharing: file)
+        } catch { errorMessage = "\(error)" }
         #endif
     }
 }
@@ -124,8 +156,12 @@ import UIKit
 
 /// The system share sheet (Save to Files, AirDrop, Telegram…).
 struct ActivityView: UIViewControllerRepresentable {
-    let items: [Any]
-    func makeUIViewController(context: Context) -> UIActivityViewController { UIActivityViewController(activityItems: items, applicationActivities: nil) }
+    let file: Library.SharedFile
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        let sheet = UIActivityViewController(activityItems: [file.url], applicationActivities: nil)
+        sheet.completionWithItemsHandler = { [file] _, _, _, _ in file.remove() }
+        return sheet
+    }
     func updateUIViewController(_ c: UIActivityViewController, context: Context) {}
 }
 #endif
